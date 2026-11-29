@@ -1134,8 +1134,7 @@ private struct DiscoverHero: View {
                 }
                 .frame(width: proxy.size.width * 0.8, height: 145, alignment: .bottom)
                 .padding(.bottom, 15)
-                Text([details?.genres.prefix(2).joined(separator: " / ") ?? item.genreNames,
-                      details?.date ?? item.year.map(String.init) ?? ""].filter { !$0.isEmpty }.joined(separator: " · "))
+                Text(metadata)
                     .font(.system(size: 14)).lineLimit(1).frame(height: 17)
                 Text("「\(item.name)」" + item.overview)
                     .font(.system(size: 12)).lineLimit(2).multilineTextAlignment(.center)
@@ -1147,6 +1146,13 @@ private struct DiscoverHero: View {
             .contentShape(Rectangle())
         }
         .accessibilityElement(children: .combine)
+    }
+
+    private var metadata: String {
+        let genres: String = details?.genres.prefix(2).joined(separator: " / ") ?? item.genreNames
+        let date: String = details?.date ?? item.year.map { String($0) } ?? ""
+        let values: [String] = [genres, date]
+        return values.filter { !$0.isEmpty }.joined(separator: " · ")
     }
 }
 
