@@ -225,7 +225,7 @@ struct DiscoverBackdrop: View {
                         .frame(width: artWidth, height: heroHeight)
                         .scaleEffect(1.2 + max(0, -scrollY) / max(heroHeight, 1), anchor: .center)
                         .offset(y: -scrollY * 0.78)
-                        .opacity(max(0, 1 - max(0, scrollY - heroHeight * 0.45) / (heroHeight * 0.55)))
+                        .opacity(max(CGFloat.zero, CGFloat(1) - max(CGFloat.zero, scrollY - heroHeight * CGFloat(0.45)) / (heroHeight * CGFloat(0.55))))
                         .opacity(videoReady ? 0 : 1)
                         .frame(width: artWidth, height: heroHeight, alignment: .top).clipped()
                         .mask {
