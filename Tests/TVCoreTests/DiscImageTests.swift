@@ -392,7 +392,14 @@ struct UDFImageBuilder {
             return Int(value)
         }
         func seal(_ d: inout [UInt8], _ id: Int, _ location: Int) {
-            set(&d, 0, le16(id) + le16(Int(version)) + [0, 0] + le16(1) + le16(crc(d[16...])) + le16(d.count - 16) + le32(location))
+            var tag: [UInt8] = le16(id)
+            tag.append(contentsOf: le16(Int(version)))
+            tag.append(contentsOf: [0, 0])
+            tag.append(contentsOf: le16(1))
+            tag.append(contentsOf: le16(crc(d[16...])))
+            tag.append(contentsOf: le16(d.count - 16))
+            tag.append(contentsOf: le32(location))
+            set(&d, 0, tag)
             d[4] = UInt8(d[0..<16].enumerated().reduce(0) { $1.offset == 4 ? $0 : ($0 + Int($1.element)) } & 0xFF)
         }
         func descriptor(_ id: Int, _ location: Int, _ size: Int = 512, _ fill: (inout [UInt8]) -> Void) -> [UInt8] {
