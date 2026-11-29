@@ -211,7 +211,7 @@ struct DiscoverBackdrop: View {
             }
             .frame(width: width, height: heroHeight)
             .offset(y: -max(0, scrollY) * 0.6)
-            .opacity(max(0, 1 - max(0, scrollY) / heroHeight))
+            .opacity(max(CGFloat.zero, CGFloat(1) - max(CGFloat.zero, scrollY) / heroHeight))
         }.ignoresSafeArea().accessibilityHidden(true).allowsHitTesting(false)
         #else
         let artWidth = max(width, bleedWidth)
@@ -246,7 +246,7 @@ struct DiscoverBackdrop: View {
                         .clipped()
                 }
                     .offset(y: -max(0, scrollY) * 0.78)
-                    .opacity(max(0, 1 - max(0, scrollY) / (heroHeight * 0.35)))
+                    .opacity(max(CGFloat.zero, CGFloat(1) - max(CGFloat.zero, scrollY) / (heroHeight * CGFloat(0.35))))
                     .allowsHitTesting(false)
             }
         }
