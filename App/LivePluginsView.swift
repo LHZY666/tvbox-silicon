@@ -175,11 +175,11 @@ struct LivePluginOfferSection: View {
     let title: String
     let address: URL
     let entries: [LivePlugins.Entry]
-    @State private var busy: Set<String> = []
-    @State private var failures: [String: String] = [:]
-    @State private var revision = 0
+    @SwiftUI.State private var busy: Set<String> = []
+    @SwiftUI.State private var failures: [String: String] = [:]
+    @SwiftUI.State private var revision = 0
     /// Icons of the plugins not installed yet, read from their ZIPs.
-    @State private var previews: [String: URL] = [:]
+    @SwiftUI.State private var previews: [String: URL] = [:]
 
     var body: some View {
         content
