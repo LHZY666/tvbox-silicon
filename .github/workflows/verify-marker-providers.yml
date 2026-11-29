@@ -15,7 +15,7 @@ defaults:
     shell: bash
 
 env:
-  TARGET_SHA: 749099510195a52e779915b3eeb9dd69af2ca4ed
+  TARGET_SHA: 57a79136f5b19d27763aa27b5fd0fbfc527095fc
   DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
   JOBS: '2'
   HOMEBREW_NO_AUTO_UPDATE: '1'
