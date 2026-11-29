@@ -15,7 +15,7 @@ defaults:
     shell: bash
 
 env:
-  TARGET_SHA: abe380e277db662ad16fcfa7c20272b6bb0e958a
+  TARGET_SHA: 749099510195a52e779915b3eeb9dd69af2ca4ed
   DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
   JOBS: '2'
   HOMEBREW_NO_AUTO_UPDATE: '1'
@@ -53,7 +53,8 @@ jobs:
           architecture: aarch64
       - name: Install verification tools
         run: brew install autoconf pkgconf cmake uv xcodegen
-      - uses: actions/cache@v4
+      - uses: actions/cache/restore@v4
+        id: media-cache
         with:
           path: |
             ~/Library/Caches/tvbox-ffmpeg/*/FFmpeg.xcframework
@@ -65,12 +66,36 @@ jobs:
           python Scripts/check-localizations.py
           bash -n Scripts/verify.sh
           Scripts/test-verify.sh
+      - name: Prepare shared media frameworks
+        id: media
+        run: |
+          set -euo pipefail
+          Scripts/build-apple-ffmpeg.sh 2>&1 | tee build/ci-ffmpeg.log
+          Scripts/build-apple-libass.sh 2>&1 | tee build/ci-libass.log
+      - name: Save completed media frameworks
+        if: ${{ !cancelled() && steps.media.outcome == 'success' && steps.media-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/Library/Caches/tvbox-ffmpeg/*/FFmpeg.xcframework
+            ~/Library/Caches/tvbox-libass/*/LibASS.xcframework
+          key: ${{ steps.media-cache.outputs.cache-primary-key }}
       - name: Prepare desktop hosts
         run: |
           set -euo pipefail
           Scripts/build-java-host.sh 2>&1 | tee build/ci-java-host.log
           Scripts/build-script-host.sh 2>&1 | tee build/ci-script-host.log
           Scripts/build-python-host.sh 2>&1 | tee build/ci-python-host.log
+      - name: Compile Swift package before mobile runtime preparation
+        run: |
+          set -euo pipefail
+          swift build --build-tests 2>&1 | tee build/ci-swift-build.log
+      - name: Generate Xcode project
+        run: xcodegen generate
+      - name: Compile macOS app before mobile runtime preparation
+        run: |
+          set -euo pipefail
+          xcodebuild -project TVBox.xcodeproj -scheme TVBox-macOS -destination 'platform=macOS' -derivedDataPath build/Verify-mac CODE_SIGNING_ALLOWED=NO build 2>&1 | tee build/ci-macos-preflight.log
       - name: Prepare iOS static runtime
         run: |
           set -euo pipefail
@@ -79,11 +104,8 @@ jobs:
         run: |
           set -euo pipefail
           Scripts/package-apple-runtime.sh tvos 2>&1 | tee build/ci-runtime-tvos.log
-      - name: Generate Xcode project
-        run: xcodegen generate
       - name: Run full repository verification with its queue
         id: verify
-        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
         run: |
           set -euo pipefail
           unset VERIFY_DIRECT VERIFY_SLOT VERIFY_STARTED
