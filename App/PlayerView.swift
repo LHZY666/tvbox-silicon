@@ -3407,8 +3407,12 @@ struct PlayerChaptersView: View {
         Task {
             var result = Outcome.failed(L10n.text("Couldn't save this frame"))
             if let frame = await Self.frame(of: item, paused: player.rate == 0) {
-                nonisolated(unsafe) let pixels = frame
-                let encoded = await Task.detached(priority: .userInitiated) { Self.encode(pixels) }.value
+                // Core Image's immutable, Sendable recipe keeps encoding off the main actor.
+                let image = CIImage(cvPixelBuffer: frame)
+                let transfer = CVBufferCopyAttachment(frame, kCVImageBufferTransferFunctionKey, nil) as? String
+                let encoded = await Task.detached(priority: .userInitiated) {
+                    Self.encode(image, transfer: transfer)
+                }.value
                 if let encoded { result = await Self.keep(encoded.data, named: Self.fileName(title, at: position, type: encoded.type)) }
             }
             busy = false
@@ -3445,10 +3449,8 @@ struct PlayerChaptersView: View {
     }
 
     /// HEIF in the frame's own color space: 10 bits for HDR (PQ or HLG), else 8. JPEG where HEIF can't be written.
-    nonisolated private static func encode(_ buffer: CVPixelBuffer) -> (data: Data, type: String)? {
-        let image = CIImage(cvPixelBuffer: buffer)
+    nonisolated private static func encode(_ image: CIImage, transfer: String?) -> (data: Data, type: String)? {
         let context = CIContext()
-        let transfer = CVBufferCopyAttachment(buffer, kCVImageBufferTransferFunctionKey, nil) as? String
         let hdr: CFString? = transfer == kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ as String ? CGColorSpace.itur_2100_PQ
             : transfer == kCVImageBufferTransferFunction_ITU_R_2100_HLG as String ? CGColorSpace.itur_2100_HLG : nil
         if let hdr, let space = CGColorSpace(name: hdr), let data = try? context.heif10Representation(of: image, colorSpace: space, options: [:]) {
