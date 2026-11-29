@@ -2,6 +2,7 @@ import Foundation
 import CryptoKit
 #if canImport(WebKit) && !os(tvOS)
 import WebKit
+import os
 #endif
 
 /// Runs Legado book sources (github.com/LegadoTeam/legado) in-process on QuickJS, with Legado's rule engine
@@ -337,17 +338,18 @@ final class NovelHost: ScriptHostExtension, @unchecked Sendable {
         case "http": return .some(NovelHTTP.shared.perform(argument))
         case "webview":
             #if canImport(WebKit) && !os(tvOS)
-            // The script thread waits while the main thread drives WebKit.
+            // The script thread waits while the main thread drives WebKit; the lock owns the shared reply.
             let semaphore = DispatchSemaphore(value: 0)
-            nonisolated(unsafe) var reply = ""
+            let reply = OSAllocatedUnfairLock(initialState: "")
             Task { @MainActor in
                 let options = (try? JSONSerialization.jsonObject(with: Data(argument.utf8))) as? [String: Any] ?? [:]
                 let answer = await NovelWebView.run(options)
-                reply = (try? JSONSerialization.data(withJSONObject: answer)).map { String(decoding: $0, as: UTF8.self) } ?? #"{"failed":"The web view failed."}"#
+                let encoded = (try? JSONSerialization.data(withJSONObject: answer)).map { String(decoding: $0, as: UTF8.self) } ?? #"{"failed":"The web view failed."}"#
+                reply.withLock { $0 = encoded }
                 semaphore.signal()
             }
             semaphore.wait()
-            return .some(reply)
+            return .some(reply.withLock { $0 })
             #else
             return .some(#"{"failed":"This source checks for a web browser, which Apple TV doesn't have. Read it on iPhone, iPad or Mac."}"#)
             #endif
