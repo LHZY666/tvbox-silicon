@@ -29,11 +29,20 @@ jobs:
           if ! command -v ffmpeg >/dev/null; then brew install ffmpeg; fi
           ffmpeg -version
           for transfer in smpte2084 arib-std-b67; do
-            file="build/HDRSourceDiagnostics/$transfer.mp4"
-            ffmpeg -hide_banner -loglevel error -y -f lavfi -i 'testsrc2=size=128x72:rate=24' -t 1 \
-              -c:v libx265 -preset ultrafast -pix_fmt yuv420p10le -tag:v hvc1 -x265-params log-level=error \
-              -color_primaries bt2020 -color_trc "$transfer" -colorspace bt2020nc "$file"
-            ffprobe -v error -show_streams -show_format -of json "$file" | tee "build/HDRSourceDiagnostics/$transfer.ffprobe.json"
+            for variant in original filter encoder; do
+              file="build/HDRSourceDiagnostics/$variant-$transfer.mp4"
+              filters=()
+              parameters=log-level=error
+              case "$variant" in
+                filter) filters=(-vf "setparams=color_primaries=bt2020:color_trc=$transfer:colorspace=bt2020nc") ;;
+                encoder) parameters="log-level=error:colorprim=bt2020:transfer=$transfer:colormatrix=bt2020nc" ;;
+              esac
+              ffmpeg -hide_banner -loglevel error -y -f lavfi -i 'testsrc2=size=128x72:rate=24' -t 1 \
+                "${filters[@]}" -c:v libx265 -preset ultrafast -pix_fmt yuv420p10le -tag:v hvc1 -x265-params "$parameters" \
+                -color_primaries bt2020 -color_trc "$transfer" -colorspace bt2020nc "$file"
+              echo "Encoded fixture: $variant-$transfer"
+              ffprobe -v error -show_entries stream=codec_name,pix_fmt,color_space,color_transfer,color_primaries -of json "$file" | tee "build/HDRSourceDiagnostics/$variant-$transfer.ffprobe.json"
+            done
           done
           xcrun swiftc -parse-as-library -target "$(uname -m)-apple-macosx15.0" .github/scripts/hdr-source-diagnostics.swift -o build/HDRSourceDiagnostics/probe
           build/HDRSourceDiagnostics/probe build/HDRSourceDiagnostics/*.mp4 | tee build/HDRSourceDiagnostics/avfoundation.log
