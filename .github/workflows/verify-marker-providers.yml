@@ -4,6 +4,17 @@ on:
   push:
     branches: [ci/marker-provider-verification]
   workflow_dispatch:
+    inputs:
+      target_sha:
+        description: Exact feature commit to check (empty keeps the original marker-provider revision)
+        required: false
+        type: string
+      mode:
+        description: Focused subtitle tests and macOS compile, or complete repository verification
+        required: true
+        default: full
+        type: choice
+        options: [focused, full]
 
 permissions:
   contents: read
@@ -13,7 +24,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  TARGET_SHA: 3ffd45ae4cadba6aa42327ff7b0f44141cd32568
+  TARGET_SHA: ${{ inputs.target_sha || '3ffd45ae4cadba6aa42327ff7b0f44141cd32568' }}
   DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
   JOBS: '2'
   HOMEBREW_NO_AUTO_UPDATE: '1'
@@ -57,13 +68,20 @@ jobs:
           java-version: '19'
           architecture: aarch64
       - name: Install full verification tools
-        run: brew install autoconf pkgconf cmake uv xcodegen
+        run: brew install autoconf pkgconf cmake uv xcodegen ffmpeg
       - uses: actions/cache@v4
         with:
           path: |
             ~/Library/Caches/tvbox-ffmpeg/*/FFmpeg.xcframework
             ~/Library/Caches/tvbox-libass/*/LibASS.xcframework
           key: apple-media-xcode27.2-${{ hashFiles('Scripts/build-apple-ffmpeg.sh', 'Scripts/build-apple-libass.sh') }}
+      - name: Prepare media libraries and run subtitle tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          Scripts/build-apple-ffmpeg.sh 2>&1 | tee build/ci-ffmpeg.log
+          Scripts/build-apple-libass.sh 2>&1 | tee build/ci-libass.log
+          swift test --no-parallel --filter 'SubtitleStyleTests|BitmapSubtitleTests' 2>&1 | tee build/ci-subtitle-tests.log
       - name: Prepare desktop hosts
         shell: bash
         run: |
@@ -74,22 +92,34 @@ jobs:
           Scripts/build-script-host.sh 2>&1 | tee build/ci-script-host.log
           Scripts/build-python-host.sh 2>&1 | tee build/ci-python-host.log
           df -h .
+      - name: Generate Xcode project
+        run: xcodegen generate
+      - name: Compile macOS app before mobile runtime preparation
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild -project TVBox.xcodeproj -scheme TVBox-macOS -destination 'platform=macOS' -derivedDataPath build/Verify-mac CODE_SIGNING_ALLOWED=NO build 2>&1 | tee build/ci-macos-preflight.log
+      - name: Run production subtitle playback regressions
+        shell: bash
+        run: |
+          set -euo pipefail
+          Scripts/test-playback-history.sh macOS 2>&1 | tee build/ci-subtitle-playback.log
       - name: Prepare iOS static runtime
+        if: (inputs.mode || 'full') == 'full'
         shell: bash
         run: |
           set -euo pipefail
           Scripts/package-apple-runtime.sh ios 2>&1 | tee build/ci-runtime-ios.log
           df -h .
       - name: Prepare tvOS static runtime
+        if: (inputs.mode || 'full') == 'full'
         shell: bash
         run: |
           set -euo pipefail
           Scripts/package-apple-runtime.sh tvos 2>&1 | tee build/ci-runtime-tvos.log
           df -h .
-      - name: Generate Xcode project
-        run: xcodegen generate
       - name: Run repository full verification with its queue
-        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        if: ${{ !cancelled() && success() && steps.toolchain.outcome == 'success' && (inputs.mode || 'full') == 'full' }}
         shell: bash
         run: |
           set -euo pipefail
