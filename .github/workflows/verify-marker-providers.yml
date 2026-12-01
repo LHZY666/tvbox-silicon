@@ -1,16 +1,14 @@
-name: Verify marker providers
+name: Verify SDR to HDR
 
 on:
-  push:
-    branches: [ci/marker-provider-verification]
   workflow_dispatch:
     inputs:
       target_sha:
-        description: Exact feature commit to check (empty keeps the original marker-provider revision)
-        required: false
+        description: Exact SDR-to-HDR feature commit to verify
+        required: true
         type: string
       mode:
-        description: Focused subtitle tests and macOS compile, or complete repository verification
+        description: GPU HDR and playback tests plus macOS compile, or complete repository verification
         required: true
         default: full
         type: choice
@@ -20,11 +18,11 @@ permissions:
   contents: read
 
 concurrency:
-  group: marker-provider-verification
+  group: sdr-hdr-verification
   cancel-in-progress: true
 
 env:
-  TARGET_SHA: ${{ inputs.target_sha || '3ffd45ae4cadba6aa42327ff7b0f44141cd32568' }}
+  TARGET_SHA: ${{ inputs.target_sha }}
   DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
   JOBS: '2'
   HOMEBREW_NO_AUTO_UPDATE: '1'
@@ -46,6 +44,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          [[ "$TARGET_SHA" =~ ^[0-9a-f]{40}$ ]]
           test "$(git rev-parse HEAD)" = "$TARGET_SHA"
           git remote set-url origin https://github.com/jo32/tvbox-silicon.git
           git fetch origin main
@@ -111,11 +110,13 @@ jobs:
         run: |
           set -euo pipefail
           xcodebuild -project TVBox.xcodeproj -scheme TVBox-macOS -destination 'platform=macOS' -derivedDataPath build/Verify-mac CODE_SIGNING_ALLOWED=NO build 2>&1 | tee build/ci-macos-preflight.log
-      - name: Run production subtitle playback regressions
+      - name: Run actual Metal HDR conversion and playback regressions
         shell: bash
         run: |
           set -euo pipefail
-          Scripts/test-playback-history.sh macOS 2>&1 | tee build/ci-subtitle-playback.log
+          Scripts/test-playback-history.sh macOS 2>&1 | tee build/ci-hdr-playback.log
+          grep -F "HDR GPU ramp:" build/ci-hdr-playback.log
+          grep -F "Test Suite 'HDRConversionTests' passed" build/ci-hdr-playback.log
       - name: Prepare iOS static runtime
         if: (inputs.mode || 'full') == 'full'
         shell: bash
@@ -141,7 +142,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: full-verification-evidence
+          name: sdr-hdr-verification-evidence
           path: |
             build/ci-*.log
             build/verify-*.log
