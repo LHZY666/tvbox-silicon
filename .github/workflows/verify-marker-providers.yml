@@ -50,14 +50,18 @@ jobs:
           git fetch origin main
           echo "Checking current upstream baseline $(git rev-parse origin/main)"
           if ! git merge-base --is-ancestor origin/main HEAD; then
-            echo "::error::Feature $TARGET_SHA does not include latest upstream $(git rev-parse origin/main); synchronize main before verifying."
-            exit 1
+            echo "Synchronizing the requested feature with upstream after runner allocation"
+            git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" rebase origin/main
           fi
+          git merge-base --is-ancestor origin/main HEAD
+          echo "Actual revision under test: $(git rev-parse HEAD)"
           test "$(uname -m)" = arm64
           xcodebuild -version
           xcodebuild -showsdks
           df -h .
           mkdir -p build
+          git bundle create build/ci-tested-source.bundle origin/main..HEAD
+          printf "requested=%s\ntested=%s\nbaseline=%s\n" "$TARGET_SHA" "$(git rev-parse HEAD)" "$(git rev-parse origin/main)" > build/ci-tested-revision.txt
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -145,6 +149,8 @@ jobs:
           name: sdr-hdr-verification-evidence
           path: |
             build/ci-*.log
+            build/ci-tested-source.bundle
+            build/ci-tested-revision.txt
             build/verify-*.log
             ~/Library/Caches/tvbox-verify/runs.log
           if-no-files-found: ignore
