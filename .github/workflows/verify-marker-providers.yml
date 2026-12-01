@@ -69,18 +69,30 @@ jobs:
           architecture: aarch64
       - name: Install full verification tools
         run: brew install autoconf pkgconf cmake uv xcodegen ffmpeg
-      - uses: actions/cache@v4
+      - uses: actions/cache/restore@v4
+        id: media-cache
         with:
           path: |
             ~/Library/Caches/tvbox-ffmpeg/*/FFmpeg.xcframework
             ~/Library/Caches/tvbox-libass/*/LibASS.xcframework
           key: apple-media-xcode27.2-${{ hashFiles('Scripts/build-apple-ffmpeg.sh', 'Scripts/build-apple-libass.sh') }}
-      - name: Prepare media libraries and run subtitle tests
+      - name: Prepare media libraries
         shell: bash
         run: |
           set -euo pipefail
           Scripts/build-apple-ffmpeg.sh 2>&1 | tee build/ci-ffmpeg.log
           Scripts/build-apple-libass.sh 2>&1 | tee build/ci-libass.log
+      - uses: actions/cache/save@v4
+        if: steps.media-cache.outputs.cache-hit != 'true'
+        with:
+          path: |
+            ~/Library/Caches/tvbox-ffmpeg/*/FFmpeg.xcframework
+            ~/Library/Caches/tvbox-libass/*/LibASS.xcframework
+          key: ${{ steps.media-cache.outputs.cache-primary-key }}
+      - name: Run subtitle tests
+        shell: bash
+        run: |
+          set -euo pipefail
           swift test --no-parallel --filter 'SubtitleStyleTests|BitmapSubtitleTests' 2>&1 | tee build/ci-subtitle-tests.log
       - name: Prepare desktop hosts
         shell: bash
