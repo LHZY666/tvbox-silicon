@@ -146,8 +146,16 @@ jobs:
             git fetch origin main
             if ! git merge-base --is-ancestor origin/main HEAD; then
               echo "Upstream advanced during preparation; synchronizing before verification pass $pass"
+              previous_revision=$(git rev-parse HEAD)
               git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" rebase origin/main
               git merge-base --is-ancestor origin/main HEAD
+              if ! git diff --quiet "$previous_revision" HEAD -- Runtime/AppleRuntime ':(glob)Scripts/*apple*.sh'; then
+                echo "Apple runtime inputs changed; removing generated runtime artifacts before rebuilding"
+                test "$PWD" = "$(git rev-parse --show-toplevel)"
+                test ! -L build
+                printf "Invalidating generated paths: %s\n" "$PWD/build/apple-runtime" "$PWD/build/AppleRuntime"
+                rm -rf -- "$PWD/build/apple-runtime" "$PWD/build/AppleRuntime"
+              fi
               Scripts/build-apple-ffmpeg.sh 2>&1 | tee "build/ci-resync-ffmpeg-$pass.log"
               Scripts/build-apple-libass.sh 2>&1 | tee "build/ci-resync-libass-$pass.log"
               Scripts/build-java-host.sh 2>&1 | tee "build/ci-resync-java-$pass.log"
