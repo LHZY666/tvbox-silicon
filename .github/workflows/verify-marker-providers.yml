@@ -86,7 +86,7 @@ jobs:
           java-version: '19'
           architecture: aarch64
       - name: Install verification tools
-        run: brew install autoconf pkgconf cmake uv xcodegen ffmpeg
+        run: brew install autoconf automake libtool pkgconf cmake ninja maven uv xcodegen ffmpeg
       - uses: actions/cache/restore@v4
         id: media-cache
         with:
@@ -110,6 +110,12 @@ jobs:
         run: |
           set -euo pipefail
           swift test --jobs 2 --no-parallel --filter 'ttml|TTML|lyric|Lyric|yrc|YRC' 2>&1 | tee build/ci-lyrics-tests.log
+      - name: Run native lyric rendering and playback tests
+        run: |
+          set -euo pipefail
+          PLAYBACK_ONLY_TESTING=PlaybackHistoryTests/MusicLyricsRenderingTests Scripts/test-playback-history.sh macOS 2>&1 | tee build/ci-lyrics-ui.log
+          result=$(find build/PlaybackHistory-macOS/DerivedData/Logs/Test -name "*.xcresult" -maxdepth 1 | head -1)
+          xcrun xcresulttool export attachments --path "$result" --output-path build/lyrics-attachments
       - name: Prepare desktop hosts
         if: inputs.mode == 'full'
         run: |
@@ -117,12 +123,28 @@ jobs:
           Scripts/build-java-host.sh 2>&1 | tee build/ci-java-host.log
           Scripts/build-script-host.sh 2>&1 | tee build/ci-script-host.log
           Scripts/build-python-host.sh 2>&1 | tee build/ci-python-host.log
-      - name: Prepare mobile runtimes
+      - uses: actions/cache/restore@v4
         if: inputs.mode == 'full'
+        id: runtime-cache
+        with:
+          path: build/AppleRuntime
+          key: apple-runtime-xcode27.2-${{ hashFiles('Runtime/AppleRuntime/**', 'Scripts/build-apple-jvm.sh', 'Scripts/build-apple-native-bindings.sh', 'Scripts/package-apple-runtime.sh') }}
+      - name: Prepare mobile runtimes
+        if: inputs.mode == 'full' && steps.runtime-cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           Scripts/package-apple-runtime.sh ios 2>&1 | tee build/ci-runtime-ios.log
           Scripts/package-apple-runtime.sh tvos 2>&1 | tee build/ci-runtime-tvos.log
+      - uses: actions/cache/save@v4
+        if: inputs.mode == 'full' && steps.runtime-cache.outputs.cache-hit != 'true'
+        with:
+          path: build/AppleRuntime
+          key: ${{ steps.runtime-cache.outputs.cache-primary-key }}
+      - name: Refresh embedded Java hosts
+        if: inputs.mode == 'full'
+        run: |
+          Scripts/sync-apple-javahost.sh iphoneos
+          Scripts/sync-apple-javahost.sh appletvos
       - name: Generate Xcode project
         if: inputs.mode == 'full'
         run: xcodegen generate
@@ -132,12 +154,6 @@ jobs:
           set -euo pipefail
           unset VERIFY_DIRECT VERIFY_SLOT VERIFY_STARTED
           Scripts/verify.sh 2>&1 | tee build/ci-full-verify.log
-      - name: Run native lyric rendering and playback tests
-        run: |
-          set -euo pipefail
-          PLAYBACK_ONLY_TESTING=PlaybackHistoryTests/MusicLyricsRenderingTests Scripts/test-playback-history.sh macOS 2>&1 | tee build/ci-lyrics-ui.log
-          result=$(find build/PlaybackHistory-macOS/DerivedData/Logs/Test -name "*.xcresult" -maxdepth 1 | head -1)
-          xcrun xcresulttool export attachments --path "$result" --output-path build/lyrics-attachments
       - name: Save verification evidence
         if: always()
         uses: actions/upload-artifact@v4
