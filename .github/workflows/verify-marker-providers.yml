@@ -12,13 +12,13 @@ on:
         required: true
         default: focused
         type: choice
-        options: [focused, full]
+        options: [red, focused, full]
 
 permissions:
   contents: read
 
 concurrency:
-  group: music-ttml-verification
+  group: music-ttml-verification-${{ inputs.mode }}
   cancel-in-progress: false
 
 env:
@@ -28,7 +28,34 @@ env:
   HOMEBREW_NO_AUTO_UPDATE: '1'
 
 jobs:
+  parser-regression:
+    if: inputs.mode == 'red'
+    runs-on: xcode-27
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.target_sha }}
+          persist-credentials: false
+      - name: Reproduce missing TTML parsing with the production parser
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import shutil
+          root = Path('build/parser-regression')
+          (root / 'Sources/TVCore').mkdir(parents=True)
+          (root / 'Tests/TVCoreTests').mkdir(parents=True)
+          # Isolate the unchanged Foundation-only parser while the complete app's media libraries build.
+          source = Path('Sources/TVCore/MusicLyrics.swift').read_text().split('/// Lyrics in the Chinese script')[0]
+          source += '\npublic enum MusicPlatform: String, Codable, Sendable { case qq, netease }\n'
+          (root / 'Sources/TVCore/MusicLyrics.swift').write_text(source)
+          shutil.copy('Tests/TVCoreTests/MusicTTMLTests.swift', root / 'Tests/TVCoreTests/')
+          (root / 'Package.swift').write_text('// swift-tools-version: 6.0\nimport PackageDescription\nlet package = Package(name: "TVCore", targets: [.target(name: "TVCore"), .testTarget(name: "TVCoreTests", dependencies: ["TVCore"])])\n')
+          PY
+          swift test --package-path build/parser-regression
   verify:
+    if: inputs.mode != 'red'
     runs-on: xcode-27
     timeout-minutes: 360
     steps:
