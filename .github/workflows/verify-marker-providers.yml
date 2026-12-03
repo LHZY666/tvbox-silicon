@@ -15,7 +15,7 @@ on:
         options: [red, focused, full]
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: music-ttml-verification-${{ inputs.mode }}
@@ -63,19 +63,32 @@ jobs:
         with:
           ref: ${{ env.TARGET_SHA }}
           fetch-depth: 0
-          persist-credentials: false
+          persist-credentials: true
       - name: Verify revision and toolchain
+        id: revision
         run: |
           set -euo pipefail
           [[ "$TARGET_SHA" =~ ^[0-9a-f]{40}$ ]]
           test "$(git rev-parse HEAD)" = "$TARGET_SHA"
+          target_ref=refs/heads/feat/apple-music-ttml-lyrics
+          test "$(git ls-remote origin "$target_ref" | cut -f1)" = "$TARGET_SHA"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git fetch https://github.com/jo32/tvbox-silicon.git main
+          git rebase FETCH_HEAD
+          # Queueing for a Mac can outlast several upstream merges. Verify and publish
+          # the freshly rebased task branch with an exact lease before any build starts.
           git fetch https://github.com/jo32/tvbox-silicon.git main
           git merge-base --is-ancestor FETCH_HEAD HEAD
+          if [ "$(git rev-parse HEAD)" != "$TARGET_SHA" ]; then
+            git push "--force-with-lease=$target_ref:$TARGET_SHA" origin "HEAD:$target_ref"
+          fi
           test "$(uname -m)" = arm64
           xcodebuild -version
           swift --version
           mkdir -p build
           printf 'tested=%s\n' "$(git rev-parse HEAD)" > build/ci-tested-revision.txt
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -112,7 +125,7 @@ jobs:
           path: |
             .build
             build/PlaybackHistory-macOS/DerivedData
-          key: lyrics-swift-xcode27.2-${{ inputs.target_sha }}
+          key: lyrics-swift-xcode27.2-${{ steps.revision.outputs.sha }}
           restore-keys: lyrics-swift-xcode27.2-
       - name: Run lyrics regression tests
         run: |
