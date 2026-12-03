@@ -1,16 +1,16 @@
-name: Verify SDR to HDR
+name: Verify TTML music lyrics
 
 on:
   workflow_dispatch:
     inputs:
       target_sha:
-        description: Exact SDR-to-HDR feature commit to verify
+        description: Exact feature commit to verify
         required: true
         type: string
       mode:
-        description: GPU HDR and playback tests plus macOS compile, or complete repository verification
+        description: Focused lyrics tests or full Apple platform verification
         required: true
-        default: full
+        default: focused
         type: choice
         options: [focused, full]
 
@@ -18,8 +18,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: sdr-hdr-verification
-  cancel-in-progress: true
+  group: music-ttml-verification
+  cancel-in-progress: false
 
 env:
   TARGET_SHA: ${{ inputs.target_sha }}
@@ -28,49 +28,35 @@ env:
   HOMEBREW_NO_AUTO_UPDATE: '1'
 
 jobs:
-  full-verify:
-    name: Full macOS, iOS and tvOS verification
+  verify:
     runs-on: xcode-27
     timeout-minutes: 360
     steps:
       - uses: actions/checkout@v4
-        id: checkout
         with:
           ref: ${{ env.TARGET_SHA }}
           fetch-depth: 0
           persist-credentials: false
       - name: Verify revision and toolchain
-        id: toolchain
-        shell: bash
         run: |
           set -euo pipefail
           [[ "$TARGET_SHA" =~ ^[0-9a-f]{40}$ ]]
           test "$(git rev-parse HEAD)" = "$TARGET_SHA"
-          git remote set-url origin https://github.com/jo32/tvbox-silicon.git
-          git fetch origin main
-          echo "Checking current upstream baseline $(git rev-parse origin/main)"
-          if ! git merge-base --is-ancestor origin/main HEAD; then
-            echo "Synchronizing the requested feature with upstream after runner allocation"
-            git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" rebase origin/main
-          fi
-          git merge-base --is-ancestor origin/main HEAD
-          echo "Actual revision under test: $(git rev-parse HEAD)"
           test "$(uname -m)" = arm64
           xcodebuild -version
-          xcodebuild -showsdks
-          df -h .
+          swift --version
           mkdir -p build
-          git bundle create build/ci-tested-source.bundle origin/main..HEAD
-          printf "requested=%s\ntested=%s\nbaseline=%s\n" "$TARGET_SHA" "$(git rev-parse HEAD)" "$(git rev-parse origin/main)" > build/ci-tested-revision.txt
+          printf 'tested=%s\n' "$(git rev-parse HEAD)" > build/ci-tested-revision.txt
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
       - uses: actions/setup-java@v4
+        if: inputs.mode == 'full'
         with:
           distribution: temurin
           java-version: '19'
           architecture: aarch64
-      - name: Install full verification tools
+      - name: Install verification tools
         run: brew install autoconf pkgconf cmake uv xcodegen ffmpeg
       - uses: actions/cache/restore@v4
         id: media-cache
@@ -80,7 +66,6 @@ jobs:
             ~/Library/Caches/tvbox-libass/*/LibASS.xcframework
           key: apple-media-xcode27.2-${{ hashFiles('Scripts/build-apple-ffmpeg.sh', 'Scripts/build-apple-libass.sh') }}
       - name: Prepare media libraries
-        shell: bash
         run: |
           set -euo pipefail
           Scripts/build-apple-ffmpeg.sh 2>&1 | tee build/ci-ffmpeg.log
@@ -92,108 +77,47 @@ jobs:
             ~/Library/Caches/tvbox-ffmpeg/*/FFmpeg.xcframework
             ~/Library/Caches/tvbox-libass/*/LibASS.xcframework
           key: ${{ steps.media-cache.outputs.cache-primary-key }}
-      - name: Run subtitle tests
-        shell: bash
+      - name: Run lyrics regression tests
         run: |
           set -euo pipefail
-          swift test --no-parallel --filter 'SubtitleStyleTests|BitmapSubtitleTests' 2>&1 | tee build/ci-subtitle-tests.log
+          swift test --jobs 2 --no-parallel --filter 'ttml|TTML|lyric|Lyric|yrc|YRC' 2>&1 | tee build/ci-lyrics-tests.log
       - name: Prepare desktop hosts
-        shell: bash
+        if: inputs.mode == 'full'
         run: |
           set -euo pipefail
-          java -version
-          mvn -version
           Scripts/build-java-host.sh 2>&1 | tee build/ci-java-host.log
           Scripts/build-script-host.sh 2>&1 | tee build/ci-script-host.log
           Scripts/build-python-host.sh 2>&1 | tee build/ci-python-host.log
-          df -h .
-      - name: Generate Xcode project
-        run: xcodegen generate
-      - name: Compile macOS app before mobile runtime preparation
-        shell: bash
-        run: |
-          set -euo pipefail
-          xcodebuild -project TVBox.xcodeproj -scheme TVBox-macOS -destination 'platform=macOS' -derivedDataPath build/Verify-mac CODE_SIGNING_ALLOWED=NO build 2>&1 | tee build/ci-macos-preflight.log
-      - name: Run actual Metal HDR conversion and playback regressions
-        shell: bash
-        run: |
-          set -euo pipefail
-          Scripts/test-playback-history.sh macOS 2>&1 | tee build/ci-hdr-playback.log
-          grep -F "HDR GPU ramp:" build/ci-hdr-playback.log
-          grep -F "Test Suite 'HDRConversionTests' passed" build/ci-hdr-playback.log
-      - name: Prepare iOS static runtime
-        if: (inputs.mode || 'full') == 'full'
-        shell: bash
+      - name: Prepare mobile runtimes
+        if: inputs.mode == 'full'
         run: |
           set -euo pipefail
           Scripts/package-apple-runtime.sh ios 2>&1 | tee build/ci-runtime-ios.log
-          df -h .
-      - name: Prepare tvOS static runtime
-        if: (inputs.mode || 'full') == 'full'
-        shell: bash
-        run: |
-          set -euo pipefail
           Scripts/package-apple-runtime.sh tvos 2>&1 | tee build/ci-runtime-tvos.log
-          df -h .
+      - name: Generate Xcode project
+        if: inputs.mode == 'full'
+        run: xcodegen generate
       - name: Run repository full verification with its queue
-        if: ${{ !cancelled() && success() && steps.toolchain.outcome == 'success' && (inputs.mode || 'full') == 'full' }}
-        shell: bash
+        if: inputs.mode == 'full'
         run: |
           set -euo pipefail
           unset VERIFY_DIRECT VERIFY_SLOT VERIFY_STARTED
-          verified=false
-          for pass in 1 2 3; do
-            git fetch origin main
-            if ! git merge-base --is-ancestor origin/main HEAD; then
-              echo "Upstream advanced during preparation; synchronizing before verification pass $pass"
-              previous_revision=$(git rev-parse HEAD)
-              git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" rebase origin/main
-              git merge-base --is-ancestor origin/main HEAD
-              if ! git diff --quiet "$previous_revision" HEAD -- Runtime/AppleRuntime ':(glob)Scripts/*apple*.sh'; then
-                echo "Apple runtime inputs changed; removing generated runtime artifacts before rebuilding"
-                test "$PWD" = "$(git rev-parse --show-toplevel)"
-                test ! -L build
-                printf "Invalidating generated paths: %s\n" "$PWD/build/apple-runtime" "$PWD/build/AppleRuntime"
-                rm -rf -- "$PWD/build/apple-runtime" "$PWD/build/AppleRuntime"
-              fi
-              Scripts/build-apple-ffmpeg.sh 2>&1 | tee "build/ci-resync-ffmpeg-$pass.log"
-              Scripts/build-apple-libass.sh 2>&1 | tee "build/ci-resync-libass-$pass.log"
-              Scripts/build-java-host.sh 2>&1 | tee "build/ci-resync-java-$pass.log"
-              Scripts/build-script-host.sh 2>&1 | tee "build/ci-resync-script-$pass.log"
-              Scripts/build-python-host.sh 2>&1 | tee "build/ci-resync-python-$pass.log"
-              Scripts/package-apple-runtime.sh ios 2>&1 | tee "build/ci-resync-ios-$pass.log"
-              Scripts/package-apple-runtime.sh tvos 2>&1 | tee "build/ci-resync-tvos-$pass.log"
-              xcodegen generate
-              Scripts/test-playback-history.sh macOS 2>&1 | tee "build/ci-hdr-playback-pass-$pass.log"
-              grep -F "HDR GPU ramp:" "build/ci-hdr-playback-pass-$pass.log"
-              grep -F "Test Suite 'HDRConversionTests' passed" "build/ci-hdr-playback-pass-$pass.log"
-            fi
-            Scripts/verify.sh 2>&1 | tee build/ci-full-verify.log "build/ci-full-verify-pass-$pass.log"
-            git fetch origin main
-            if git merge-base --is-ancestor origin/main HEAD; then
-              git bundle create build/ci-updated-source.bundle origin/main..HEAD
-              mv build/ci-updated-source.bundle build/ci-tested-source.bundle
-              printf "requested=%s\ntested=%s\nbaseline=%s\n" "$TARGET_SHA" "$(git rev-parse HEAD)" "$(git rev-parse origin/main)" > build/ci-tested-revision.txt
-              echo "Final verified revision: $(git rev-parse HEAD)"
-              verified=true
-              break
-            fi
-            echo "Upstream advanced during verification pass $pass; repeating on this runner"
-          done
-          if [[ "$verified" != true ]]; then
-            echo "::error::Upstream kept advancing during all three verification passes"
-            exit 1
-          fi
-      - name: Save full verification evidence
+          Scripts/verify.sh 2>&1 | tee build/ci-full-verify.log
+      - name: Run native lyric rendering and playback tests
+        if: inputs.mode == 'full'
+        run: |
+          set -euo pipefail
+          Scripts/test-playback-history.sh macOS 2>&1 | tee build/ci-lyrics-ui.log
+      - name: Save verification evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: sdr-hdr-verification-evidence
+          name: music-ttml-evidence
           path: |
             build/ci-*.log
-            build/ci-tested-source.bundle
             build/ci-tested-revision.txt
             build/verify-*.log
+            build/lyrics-*.png
             ~/Library/Caches/tvbox-verify/runs.log
           if-no-files-found: ignore
           retention-days: 14
