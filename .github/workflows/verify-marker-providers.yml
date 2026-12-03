@@ -30,7 +30,7 @@ env:
 jobs:
   parser-regression:
     if: inputs.mode == 'red'
-    runs-on: xcode-27
+    runs-on: macos-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
@@ -53,7 +53,7 @@ jobs:
           shutil.copy('Tests/TVCoreTests/MusicTTMLTests.swift', root / 'Tests/TVCoreTests/')
           (root / 'Package.swift').write_text('// swift-tools-version: 6.0\nimport PackageDescription\nlet package = Package(name: "TVCore", targets: [.target(name: "TVCore"), .testTarget(name: "TVCoreTests", dependencies: ["TVCore"])])\n')
           PY
-          swift test --package-path build/parser-regression
+          env -u DEVELOPER_DIR swift test --package-path build/parser-regression
   verify:
     if: inputs.mode != 'red'
     runs-on: xcode-27
