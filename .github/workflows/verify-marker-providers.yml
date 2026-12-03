@@ -69,6 +69,8 @@ jobs:
           set -euo pipefail
           [[ "$TARGET_SHA" =~ ^[0-9a-f]{40}$ ]]
           test "$(git rev-parse HEAD)" = "$TARGET_SHA"
+          git fetch https://github.com/jo32/tvbox-silicon.git main
+          git merge-base --is-ancestor FETCH_HEAD HEAD
           test "$(uname -m)" = arm64
           xcodebuild -version
           swift --version
@@ -131,10 +133,11 @@ jobs:
           unset VERIFY_DIRECT VERIFY_SLOT VERIFY_STARTED
           Scripts/verify.sh 2>&1 | tee build/ci-full-verify.log
       - name: Run native lyric rendering and playback tests
-        if: inputs.mode == 'full'
         run: |
           set -euo pipefail
-          Scripts/test-playback-history.sh macOS 2>&1 | tee build/ci-lyrics-ui.log
+          PLAYBACK_ONLY_TESTING=PlaybackHistoryTests/MusicLyricsRenderingTests Scripts/test-playback-history.sh macOS 2>&1 | tee build/ci-lyrics-ui.log
+          result=$(find build/PlaybackHistory-macOS/DerivedData/Logs/Test -name "*.xcresult" -maxdepth 1 | head -1)
+          xcrun xcresulttool export attachments --path "$result" --output-path build/lyrics-attachments
       - name: Save verification evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -145,6 +148,7 @@ jobs:
             build/ci-tested-revision.txt
             build/verify-*.log
             build/lyrics-*.png
+            build/lyrics-attachments
             ~/Library/Caches/tvbox-verify/runs.log
           if-no-files-found: ignore
           retention-days: 14
