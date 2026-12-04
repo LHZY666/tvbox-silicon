@@ -208,7 +208,7 @@ jobs:
           unset VERIFY_DIRECT VERIFY_SLOT VERIFY_STARTED
           Scripts/verify.sh 2>&1 | tee build/ci-full-verify.log
       - name: Recheck upstream and rebuild if it advanced
-        if: inputs.mode == 'full'
+        if: inputs.mode == 'full' || inputs.mode == 'focused'
         run: |
           set -euo pipefail
           unset VERIFY_DIRECT VERIFY_SLOT VERIFY_STARTED
@@ -229,20 +229,27 @@ jobs:
             git merge-base --is-ancestor FETCH_HEAD HEAD
             git push "--force-with-lease=$target_ref:$previous" origin "HEAD:$target_ref"
             printf 'tested=%s\n' "$(git rev-parse HEAD)" > build/ci-tested-revision.txt
-            Scripts/build-java-host.sh 2>&1 | tee -a build/ci-java-host.log
-            Scripts/build-script-host.sh 2>&1 | tee -a build/ci-script-host.log
-            Scripts/build-python-host.sh 2>&1 | tee -a build/ci-python-host.log
-            if ! git diff --quiet "$previous" HEAD -- Runtime/AppleRuntime Scripts/build-apple-jvm.sh Scripts/build-apple-native-bindings.sh Scripts/package-apple-runtime.sh; then
-              Scripts/package-apple-runtime.sh ios 2>&1 | tee -a build/ci-runtime-ios.log
-              Scripts/package-apple-runtime.sh tvos 2>&1 | tee -a build/ci-runtime-tvos.log
+            if [[ "${{ inputs.mode }}" == full ]]; then
+              Scripts/build-java-host.sh 2>&1 | tee -a build/ci-java-host.log
+              Scripts/build-script-host.sh 2>&1 | tee -a build/ci-script-host.log
+              Scripts/build-python-host.sh 2>&1 | tee -a build/ci-python-host.log
+              if ! git diff --quiet "$previous" HEAD -- Runtime/AppleRuntime Scripts/build-apple-jvm.sh Scripts/build-apple-native-bindings.sh Scripts/package-apple-runtime.sh; then
+                Scripts/package-apple-runtime.sh ios 2>&1 | tee -a build/ci-runtime-ios.log
+                Scripts/package-apple-runtime.sh tvos 2>&1 | tee -a build/ci-runtime-tvos.log
+              fi
+              Scripts/sync-apple-javahost.sh iphoneos
+              Scripts/sync-apple-javahost.sh appletvos
+              xcodegen generate
+            else
+              swift test --jobs 2 --no-parallel --filter 'ttml|TTML|lyric|Lyric|yrc|YRC' 2>&1 | tee -a build/ci-lyrics-tests.log
+              ONLINE_TTML_SMOKE=1 swift test --skip-build --no-parallel --filter onlineTTMLLiveServiceFindsNetEaseAndQQOnlyTracks 2>&1 | tee -a build/ci-online-ttml-smoke.log
             fi
-            Scripts/sync-apple-javahost.sh iphoneos
-            Scripts/sync-apple-javahost.sh appletvos
-            xcodegen generate
             PLAYBACK_ONLY_TESTING=PlaybackHistoryTests/MusicLyricsRenderingTests Scripts/test-playback-history.sh macOS 2>&1 | tee -a build/ci-lyrics-ui.log
             result=$(find build/PlaybackHistory-macOS/DerivedData/Logs/Test -maxdepth 1 -name "*.xcresult" | sort | tail -1)
             xcrun xcresulttool export attachments --path "$result" --output-path "build/lyrics-attachments-$refresh"
-            Scripts/verify.sh 2>&1 | tee -a build/ci-full-verify.log
+            if [[ "${{ inputs.mode }}" == full ]]; then
+              Scripts/verify.sh 2>&1 | tee -a build/ci-full-verify.log
+            fi
           done
           git fetch https://github.com/jo32/tvbox-silicon.git main
           git merge-base --is-ancestor FETCH_HEAD HEAD
