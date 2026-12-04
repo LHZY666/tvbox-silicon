@@ -133,6 +133,11 @@ jobs:
         run: |
           set -euo pipefail
           swift test --jobs 2 --no-parallel --filter 'ttml|TTML|lyric|Lyric|yrc|YRC' 2>&1 | tee build/ci-lyrics-tests.log
+      - name: Check live AMLL lyrics for NetEase and QQ metadata fallback
+        if: inputs.mode == 'focused' || inputs.mode == 'full'
+        run: |
+          set -euo pipefail
+          ONLINE_TTML_SMOKE=1 swift test --skip-build --no-parallel --filter onlineTTMLLiveServiceFindsNetEaseAndQQOnlyTracks 2>&1 | tee build/ci-online-ttml-smoke.log
       - name: Run native lyric rendering and playback tests
         id: native-lyrics
         continue-on-error: ${{ inputs.mode == 'online-red' }}
