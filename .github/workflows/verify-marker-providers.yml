@@ -12,7 +12,7 @@ on:
         required: true
         default: focused
         type: choice
-        options: [red, focused, full]
+        options: [red, online-red, focused, full]
 
 permissions:
   contents: write
@@ -128,15 +128,24 @@ jobs:
           key: lyrics-swift-xcode27.2-${{ steps.revision.outputs.sha }}
           restore-keys: lyrics-swift-xcode27.2-
       - name: Run lyrics regression tests
+        id: lyrics
+        continue-on-error: ${{ inputs.mode == 'online-red' }}
         run: |
           set -euo pipefail
           swift test --jobs 2 --no-parallel --filter 'ttml|TTML|lyric|Lyric|yrc|YRC' 2>&1 | tee build/ci-lyrics-tests.log
       - name: Run native lyric rendering and playback tests
+        id: native-lyrics
+        continue-on-error: ${{ inputs.mode == 'online-red' }}
         run: |
           set -euo pipefail
           PLAYBACK_ONLY_TESTING=PlaybackHistoryTests/MusicLyricsRenderingTests Scripts/test-playback-history.sh macOS 2>&1 | tee build/ci-lyrics-ui.log
           result=$(find build/PlaybackHistory-macOS/DerivedData/Logs/Test -maxdepth 1 -name "*.xcresult" | sort | tail -1)
           xcrun xcresulttool export attachments --path "$result" --output-path build/lyrics-attachments
+      - name: Confirm online and animation regressions fail before implementation
+        if: inputs.mode == 'online-red'
+        run: |
+          test '${{ steps.lyrics.outcome }}' = failure
+          test '${{ steps.native-lyrics.outcome }}' = failure
       - name: Check the previous full-suite failures
         if: inputs.mode == 'full'
         run: |
