@@ -203,6 +203,13 @@ jobs:
             git fetch https://github.com/jo32/tvbox-silicon.git main
             if git merge-base --is-ancestor FETCH_HEAD HEAD; then exit 0; fi
             previous=$(git rev-parse HEAD)
+            # XcodeGen rewrites the tracked project and Xcode may refresh its package lock.
+            # Keep their build-time diff as evidence, then regenerate from the rebased sources.
+            git diff --binary > "build/ci-generated-before-refresh-$refresh.patch"
+            git status --short
+            git stash push -m "CI generated Xcode files before refresh $refresh" -- TVBox.xcodeproj/project.pbxproj TVBox.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved
+            git diff --quiet
+            git diff --cached --quiet
             git rebase FETCH_HEAD
             git fetch https://github.com/jo32/tvbox-silicon.git main
             git merge-base --is-ancestor FETCH_HEAD HEAD
@@ -247,6 +254,7 @@ jobs:
           name: music-ttml-evidence
           path: |
             build/ci-*.log
+            build/ci-generated-before-refresh-*.patch
             build/ci-tested-revision.txt
             build/verify-*.log
             build/lyrics-*.png
