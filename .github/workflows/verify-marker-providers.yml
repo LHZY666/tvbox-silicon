@@ -70,7 +70,7 @@ jobs:
           set -euo pipefail
           [[ "$TARGET_SHA" =~ ^[0-9a-f]{40}$ ]]
           test "$(git rev-parse HEAD)" = "$TARGET_SHA"
-          target_ref=refs/heads/feat/apple-music-ttml-lyrics
+          target_ref=refs/heads/codex/online-ttml
           test "$(git ls-remote origin "$target_ref" | cut -f1)" = "$TARGET_SHA"
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
@@ -212,7 +212,7 @@ jobs:
         run: |
           set -euo pipefail
           unset VERIFY_DIRECT VERIFY_SLOT VERIFY_STARTED
-          target_ref=refs/heads/feat/apple-music-ttml-lyrics
+          target_ref=refs/heads/codex/online-ttml
           for refresh in 1 2 3; do
             git fetch https://github.com/jo32/tvbox-silicon.git main
             if git merge-base --is-ancestor FETCH_HEAD HEAD; then exit 0; fi
