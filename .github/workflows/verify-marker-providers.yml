@@ -17,7 +17,7 @@ on:
         required: true
         default: focused
         type: choice
-        options: [red, online-red, focused, full]
+        options: [red, online-red, focused, full, ui]
 
 permissions:
   contents: write
@@ -29,6 +29,7 @@ concurrency:
 env:
   TARGET_SHA: ${{ inputs.target_sha }}
   TARGET_BRANCH: ${{ inputs.target_branch }}
+  VERIFY_MODE: ${{ inputs.mode }}
   DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
   JOBS: '2'
   HOMEBREW_NO_AUTO_UPDATE: '1'
@@ -82,7 +83,7 @@ jobs:
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git fetch https://github.com/jo32/tvbox-silicon.git main
-          git rebase FETCH_HEAD
+          if [ "$VERIFY_MODE" != ui ]; then git rebase FETCH_HEAD; fi
           # Queueing for a Mac can outlast several upstream merges. Verify and publish
           # the freshly rebased task branch with an exact lease before any build starts.
           git fetch https://github.com/jo32/tvbox-silicon.git main
@@ -127,6 +128,7 @@ jobs:
             ~/Library/Caches/tvbox-libass/*/LibASS.xcframework
           key: ${{ steps.media-cache.outputs.cache-primary-key }}
       - uses: actions/cache/restore@v4
+        if: inputs.mode != 'ui'
         id: swift-cache
         with:
           path: |
@@ -135,6 +137,7 @@ jobs:
           key: lyrics-swift-xcode27.2-${{ steps.revision.outputs.sha }}
           restore-keys: lyrics-swift-xcode27.2-
       - name: Run lyrics regression tests
+        if: inputs.mode != 'ui'
         id: lyrics
         continue-on-error: ${{ inputs.mode == 'online-red' }}
         run: |
@@ -146,6 +149,7 @@ jobs:
           set -euo pipefail
           ONLINE_TTML_SMOKE=1 swift test --skip-build --no-parallel --filter onlineTTMLLiveServiceFindsNetEaseAndQQOnlyTracks 2>&1 | tee build/ci-online-ttml-smoke.log
       - name: Run native lyric rendering and playback tests
+        if: inputs.mode != 'ui'
         id: native-lyrics
         continue-on-error: ${{ inputs.mode == 'online-red' }}
         run: |
@@ -270,12 +274,52 @@ jobs:
             build/Verify-tv
           key: ${{ steps.platform-cache.outputs.cache-primary-key }}
       - uses: actions/cache/save@v4
-        if: always() && steps.swift-cache.outputs.cache-hit != 'true'
+        if: always() && inputs.mode != 'ui' && steps.swift-cache.outputs.cache-hit != 'true'
         with:
           path: |
             .build
             build/PlaybackHistory-macOS/DerivedData
           key: ${{ steps.swift-cache.outputs.cache-primary-key }}
+      - uses: actions/cache/restore@v4
+        if: inputs.mode == 'ui'
+        id: music-ui-cache
+        with:
+          path: |
+            build/MusicSettingsUI-macOS/DerivedData
+            build/MusicSettingsUI-iOS/DerivedData
+            build/MusicSettingsUI-tvOS/DerivedData
+          key: music-settings-ui-xcode27.2-${{ steps.revision.outputs.sha }}
+          restore-keys: music-settings-ui-xcode27.2-
+      - name: Verify AMLL address interaction on Apple platforms
+        if: inputs.mode == 'ui'
+        run: |
+          set -euo pipefail
+          xcodebuild -showsdks 2>&1 | tee build/ci-ui-sdks.log
+          xcrun simctl list runtimes 2>&1 | tee build/ci-ui-runtimes.log
+          xcrun simctl list devices available 2>&1 | tee build/ci-ui-devices.log
+          status=0
+          for platform in macOS iOS tvOS; do
+            bash Scripts/test-music-settings-ui.sh "$platform" 2>&1 | tee "build/ci-music-settings-ui-$platform.log" || status=1
+          done
+          test "$(git rev-parse HEAD)" = "$TARGET_SHA"
+          exit "$status"
+      - name: Export address interaction screenshots
+        if: always() && inputs.mode == 'ui'
+        run: |
+          for platform in macOS iOS tvOS; do
+            result="build/MusicSettingsUI-$platform/Results.xcresult"
+            if [ -d "$result" ]; then
+              xcrun xcresulttool export attachments --path "$result" --output-path "build/music-settings-ui-attachments-$platform"
+            fi
+          done
+      - uses: actions/cache/save@v4
+        if: always() && inputs.mode == 'ui' && steps.music-ui-cache.outputs.cache-hit != 'true'
+        with:
+          path: |
+            build/MusicSettingsUI-macOS/DerivedData
+            build/MusicSettingsUI-iOS/DerivedData
+            build/MusicSettingsUI-tvOS/DerivedData
+          key: ${{ steps.music-ui-cache.outputs.cache-primary-key }}
       - name: Save verification evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -289,6 +333,9 @@ jobs:
             build/lyrics-*.png
             build/lyrics-attachments
             build/lyrics-attachments-*
+            build/MusicSettingsUI-*/Results.xcresult
+            build/MusicSettingsUI-*/destination.txt
+            build/music-settings-ui-attachments-*
             ~/Library/Caches/tvbox-verify/runs.log
           if-no-files-found: ignore
           retention-days: 14
