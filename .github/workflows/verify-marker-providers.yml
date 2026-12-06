@@ -7,6 +7,11 @@ on:
         description: Exact feature commit to verify
         required: true
         type: string
+      target_branch:
+        description: Existing feature branch containing target_sha
+        required: true
+        default: codex/online-ttml
+        type: string
       mode:
         description: Focused lyrics tests or full Apple platform verification
         required: true
@@ -23,6 +28,7 @@ concurrency:
 
 env:
   TARGET_SHA: ${{ inputs.target_sha }}
+  TARGET_BRANCH: ${{ inputs.target_branch }}
   DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
   JOBS: '2'
   HOMEBREW_NO_AUTO_UPDATE: '1'
@@ -70,7 +76,8 @@ jobs:
           set -euo pipefail
           [[ "$TARGET_SHA" =~ ^[0-9a-f]{40}$ ]]
           test "$(git rev-parse HEAD)" = "$TARGET_SHA"
-          target_ref=refs/heads/codex/online-ttml
+          target_ref="refs/heads/$TARGET_BRANCH"
+          git check-ref-format "$target_ref"
           test "$(git ls-remote origin "$target_ref" | cut -f1)" = "$TARGET_SHA"
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
@@ -132,7 +139,7 @@ jobs:
         continue-on-error: ${{ inputs.mode == 'online-red' }}
         run: |
           set -euo pipefail
-          swift test --jobs 2 --no-parallel --filter 'ttml|TTML|lyric|Lyric|yrc|YRC' 2>&1 | tee build/ci-lyrics-tests.log
+          swift test --jobs 2 --no-parallel --filter 'ttml|TTML|lyric|Lyric|yrc|YRC|catalogAnswersParse|catalogsMergeOnlyTheSameRecording|neteaseSongsComeFromNeteaseItselfWithoutGDsBudget' 2>&1 | tee build/ci-lyrics-tests.log
       - name: Check live AMLL lyrics for NetEase and QQ metadata fallback
         if: inputs.mode == 'focused' || inputs.mode == 'full'
         run: |
@@ -212,7 +219,8 @@ jobs:
         run: |
           set -euo pipefail
           unset VERIFY_DIRECT VERIFY_SLOT VERIFY_STARTED
-          target_ref=refs/heads/codex/online-ttml
+          target_ref="refs/heads/$TARGET_BRANCH"
+          git check-ref-format "$target_ref"
           for refresh in 1 2 3; do
             git fetch https://github.com/jo32/tvbox-silicon.git main
             if git merge-base --is-ancestor FETCH_HEAD HEAD; then exit 0; fi
@@ -241,7 +249,7 @@ jobs:
               Scripts/sync-apple-javahost.sh appletvos
               xcodegen generate
             else
-              swift test --jobs 2 --no-parallel --filter 'ttml|TTML|lyric|Lyric|yrc|YRC' 2>&1 | tee -a build/ci-lyrics-tests.log
+              swift test --jobs 2 --no-parallel --filter 'ttml|TTML|lyric|Lyric|yrc|YRC|catalogAnswersParse|catalogsMergeOnlyTheSameRecording|neteaseSongsComeFromNeteaseItselfWithoutGDsBudget' 2>&1 | tee -a build/ci-lyrics-tests.log
               ONLINE_TTML_SMOKE=1 swift test --skip-build --no-parallel --filter onlineTTMLLiveServiceFindsNetEaseAndQQOnlyTracks 2>&1 | tee -a build/ci-online-ttml-smoke.log
             fi
             PLAYBACK_ONLY_TESTING=PlaybackHistoryTests/MusicLyricsRenderingTests Scripts/test-playback-history.sh macOS 2>&1 | tee -a build/ci-lyrics-ui.log
