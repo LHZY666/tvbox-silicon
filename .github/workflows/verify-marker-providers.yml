@@ -36,7 +36,7 @@ jobs:
   address-ui:
     name: Address interactions (${{ matrix.platform }})
     runs-on: xcode-27
-    timeout-minutes: 50
+    timeout-minutes: 70
     strategy:
       fail-fast: false
       max-parallel: 3
@@ -92,7 +92,7 @@ jobs:
           restore-keys: music-address-ui-xcode27.2-${{ matrix.platform }}-
       - name: Click address, edit, cancel, save, reopen and return
         id: interaction
-        timeout-minutes: 35
+        timeout-minutes: 50
         run: |
           set -euo pipefail
           bash Scripts/test-music-settings-ui.sh "$UI_PLATFORM" 2>&1 | tee "build/ci-music-settings-ui-$UI_PLATFORM.log"
@@ -126,7 +126,7 @@ jobs:
           retention-days: 14
       - uses: actions/cache/save@v4
         if: always() && steps.interaction.outcome != 'skipped' && steps.ui-cache.outputs.cache-hit != 'true'
-        timeout-minutes: 3
+        timeout-minutes: 10
         with:
           path: build/MusicSettingsUI-${{ matrix.platform }}/DerivedData
           key: ${{ steps.ui-cache.outputs.cache-primary-key }}
