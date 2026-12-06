@@ -1,4 +1,4 @@
-name: Verify TTML music lyrics
+name: Verify AMLL address interactions
 
 on:
   workflow_dispatch:
@@ -8,106 +8,69 @@ on:
         required: true
         type: string
       target_branch:
-        description: Existing feature branch containing target_sha
+        description: Existing fork branch containing target_sha
         required: true
-        default: codex/online-ttml
+        default: fix/online-ttml-catalog-ids
         type: string
-      mode:
-        description: Focused lyrics tests or full Apple platform verification
+      platforms:
+        description: JSON array containing macOS, iOS and/or tvOS
         required: true
-        default: focused
-        type: choice
-        options: [red, online-red, focused, full, ui]
+        default: '["macOS","iOS","tvOS"]'
+        type: string
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
-  group: music-ttml-verification-${{ inputs.mode }}
+  group: music-address-ui-${{ inputs.target_sha }}
   cancel-in-progress: false
 
 env:
   TARGET_SHA: ${{ inputs.target_sha }}
   TARGET_BRANCH: ${{ inputs.target_branch }}
-  VERIFY_MODE: ${{ inputs.mode }}
   DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
   JOBS: '2'
   HOMEBREW_NO_AUTO_UPDATE: '1'
 
 jobs:
-  parser-regression:
-    if: inputs.mode == 'red'
-    runs-on: macos-latest
-    timeout-minutes: 10
+  address-ui:
+    name: Address interactions (${{ matrix.platform }})
+    runs-on: xcode-27
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        platform: ${{ fromJSON(inputs.platforms) }}
+    env:
+      UI_PLATFORM: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.target_sha }}
-          persist-credentials: false
-      - name: Reproduce missing TTML parsing with the production parser
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          from pathlib import Path
-          import shutil
-          root = Path('build/parser-regression')
-          (root / 'Sources/TVCore').mkdir(parents=True)
-          (root / 'Tests/TVCoreTests').mkdir(parents=True)
-          # Isolate the unchanged Foundation-only parser while the complete app's media libraries build.
-          source = Path('Sources/TVCore/MusicLyrics.swift').read_text().split('/// Lyrics in the Chinese script')[0]
-          source += '\npublic enum MusicPlatform: String, Codable, Sendable { case qq, netease }\n'
-          (root / 'Sources/TVCore/MusicLyrics.swift').write_text(source)
-          shutil.copy('Tests/TVCoreTests/MusicTTMLTests.swift', root / 'Tests/TVCoreTests/')
-          (root / 'Package.swift').write_text('// swift-tools-version: 6.0\nimport PackageDescription\nlet package = Package(name: "TVCore", targets: [.target(name: "TVCore"), .testTarget(name: "TVCoreTests", dependencies: ["TVCore"])])\n')
-          PY
-          env -u DEVELOPER_DIR swift test --package-path build/parser-regression
-  verify:
-    if: inputs.mode != 'red'
-    runs-on: xcode-27
-    timeout-minutes: 360
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ env.TARGET_SHA }}
           fetch-depth: 0
-          persist-credentials: true
-      - name: Verify revision and toolchain
-        id: revision
+          persist-credentials: false
+      - name: Verify exact source revision and toolchain
         run: |
           set -euo pipefail
+          case "$UI_PLATFORM" in macOS|iOS|tvOS) ;; *) exit 2 ;; esac
           [[ "$TARGET_SHA" =~ ^[0-9a-f]{40}$ ]]
           test "$(git rev-parse HEAD)" = "$TARGET_SHA"
           target_ref="refs/heads/$TARGET_BRANCH"
           git check-ref-format "$target_ref"
           test "$(git ls-remote origin "$target_ref" | cut -f1)" = "$TARGET_SHA"
-          git config user.name 'github-actions[bot]'
-          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git fetch https://github.com/jo32/tvbox-silicon.git main
-          if [ "$VERIFY_MODE" != ui ]; then git rebase FETCH_HEAD; fi
-          # Queueing for a Mac can outlast several upstream merges. Verify and publish
-          # the freshly rebased task branch with an exact lease before any build starts.
           git fetch https://github.com/jo32/tvbox-silicon.git main
           git merge-base --is-ancestor FETCH_HEAD HEAD
-          if [ "$(git rev-parse HEAD)" != "$TARGET_SHA" ]; then
-            git push "--force-with-lease=$target_ref:$TARGET_SHA" origin "HEAD:$target_ref"
-          fi
           test "$(uname -m)" = arm64
           xcodebuild -version
           swift --version
           mkdir -p build
-          printf 'tested=%s\n' "$(git rev-parse HEAD)" > build/ci-tested-revision.txt
-          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          printf 'tested=%s\nupstream=%s\nplatform=%s\n' "$(git rev-parse HEAD)" "$(git rev-parse FETCH_HEAD)" "$UI_PLATFORM" > build/ci-tested-revision.txt
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - uses: actions/setup-java@v4
-        if: inputs.mode == 'full'
-        with:
-          distribution: temurin
-          java-version: '19'
-          architecture: aarch64
-      - name: Install verification tools
-        run: brew install autoconf automake libtool pkgconf cmake ninja maven uv xcodegen ffmpeg
+      - name: Install native UI verification tools
+        run: brew install autoconf automake libtool pkgconf cmake ninja xcodegen ffmpeg
       - uses: actions/cache/restore@v4
         id: media-cache
         with:
@@ -116,226 +79,53 @@ jobs:
             ~/Library/Caches/tvbox-libass/*/LibASS.xcframework
           key: apple-media-xcode27.2-${{ hashFiles('Scripts/build-apple-ffmpeg.sh', 'Scripts/build-apple-libass.sh') }}
       - name: Prepare media libraries
+        timeout-minutes: 8
         run: |
           set -euo pipefail
           Scripts/build-apple-ffmpeg.sh 2>&1 | tee build/ci-ffmpeg.log
           Scripts/build-apple-libass.sh 2>&1 | tee build/ci-libass.log
-      - uses: actions/cache/save@v4
-        if: steps.media-cache.outputs.cache-hit != 'true'
-        with:
-          path: |
-            ~/Library/Caches/tvbox-ffmpeg/*/FFmpeg.xcframework
-            ~/Library/Caches/tvbox-libass/*/LibASS.xcframework
-          key: ${{ steps.media-cache.outputs.cache-primary-key }}
       - uses: actions/cache/restore@v4
-        if: inputs.mode != 'ui'
-        id: swift-cache
+        id: ui-cache
         with:
-          path: |
-            .build
-            build/PlaybackHistory-macOS/DerivedData
-          key: lyrics-swift-xcode27.2-${{ steps.revision.outputs.sha }}
-          restore-keys: lyrics-swift-xcode27.2-
-      - name: Run lyrics regression tests
-        if: inputs.mode != 'ui'
-        id: lyrics
-        continue-on-error: ${{ inputs.mode == 'online-red' }}
+          path: build/MusicSettingsUI-${{ matrix.platform }}/DerivedData
+          key: music-address-ui-xcode27.2-${{ matrix.platform }}-${{ github.run_id }}
+          restore-keys: music-address-ui-xcode27.2-${{ matrix.platform }}-
+      - name: Click address, edit, cancel, save, reopen and return
+        id: interaction
+        timeout-minutes: 20
         run: |
           set -euo pipefail
-          swift test --jobs 2 --no-parallel --filter 'ttml|TTML|lyric|Lyric|yrc|YRC|catalogAnswersParse|catalogsMergeOnlyTheSameRecording|neteaseSongsComeFromNeteaseItselfWithoutGDsBudget' 2>&1 | tee build/ci-lyrics-tests.log
-      - name: Check live AMLL lyrics for NetEase and QQ metadata fallback
-        if: inputs.mode == 'focused' || inputs.mode == 'full'
-        run: |
-          set -euo pipefail
-          ONLINE_TTML_SMOKE=1 swift test --skip-build --no-parallel --filter onlineTTMLLiveServiceFindsNetEaseAndQQOnlyTracks 2>&1 | tee build/ci-online-ttml-smoke.log
-      - name: Run native lyric rendering and playback tests
-        if: inputs.mode != 'ui'
-        id: native-lyrics
-        continue-on-error: ${{ inputs.mode == 'online-red' }}
-        run: |
-          set -euo pipefail
-          PLAYBACK_ONLY_TESTING=PlaybackHistoryTests/MusicLyricsRenderingTests Scripts/test-playback-history.sh macOS 2>&1 | tee build/ci-lyrics-ui.log
-          result=$(find build/PlaybackHistory-macOS/DerivedData/Logs/Test -maxdepth 1 -name "*.xcresult" | sort | tail -1)
-          xcrun xcresulttool export attachments --path "$result" --output-path build/lyrics-attachments
-      - name: Confirm online and animation regressions fail before implementation
-        if: inputs.mode == 'online-red'
-        run: |
-          test '${{ steps.lyrics.outcome }}' = failure
-          test '${{ steps.native-lyrics.outcome }}' = failure
-      - name: Check the previous full-suite failures
-        if: inputs.mode == 'full'
-        run: |
-          set -euo pipefail
-          swift test --jobs 2 --no-parallel --filter 'agentSettingsCatalogCoversSettingsPages|MediaServerSyncTests' 2>&1 | tee build/ci-previous-failures.log
-          for attempt in 1 2 3; do
-            swift test --skip-build --no-parallel --filter cancellingTheWaitStopsAsking 2>&1 | tee -a build/ci-previous-failures.log
-          done
-      - name: Prepare desktop hosts
-        if: inputs.mode == 'full'
-        run: |
-          set -euo pipefail
-          Scripts/build-java-host.sh 2>&1 | tee build/ci-java-host.log
-          Scripts/build-script-host.sh 2>&1 | tee build/ci-script-host.log
-          Scripts/build-python-host.sh 2>&1 | tee build/ci-python-host.log
-      - uses: actions/cache/restore@v4
-        if: inputs.mode == 'full'
-        id: runtime-cache
-        with:
-          path: build/AppleRuntime
-          key: apple-runtime-xcode27.2-${{ hashFiles('Runtime/AppleRuntime/**', 'Scripts/build-apple-jvm.sh', 'Scripts/build-apple-native-bindings.sh', 'Scripts/package-apple-runtime.sh') }}
-      - name: Prepare mobile runtimes
-        if: inputs.mode == 'full' && steps.runtime-cache.outputs.cache-hit != 'true'
-        run: |
-          set -euo pipefail
-          Scripts/package-apple-runtime.sh ios 2>&1 | tee build/ci-runtime-ios.log
-          Scripts/package-apple-runtime.sh tvos 2>&1 | tee build/ci-runtime-tvos.log
-      - uses: actions/cache/save@v4
-        if: inputs.mode == 'full' && steps.runtime-cache.outputs.cache-hit != 'true'
-        with:
-          path: build/AppleRuntime
-          key: ${{ steps.runtime-cache.outputs.cache-primary-key }}
-      - name: Refresh embedded Java hosts
-        if: inputs.mode == 'full'
-        run: |
-          Scripts/sync-apple-javahost.sh iphoneos
-          Scripts/sync-apple-javahost.sh appletvos
-      - name: Generate Xcode project
-        if: inputs.mode == 'full'
-        run: xcodegen generate
-      - uses: actions/cache/restore@v4
-        if: inputs.mode == 'full'
-        id: platform-cache
-        with:
-          path: |
-            build/Verify-mac
-            build/Verify-ios
-            build/Verify-tv
-          key: lyrics-platforms-xcode27.2-${{ steps.revision.outputs.sha }}
-          restore-keys: lyrics-platforms-xcode27.2-
-      - name: Run repository full verification with its queue
-        if: inputs.mode == 'full'
-        run: |
-          set -euo pipefail
-          unset VERIFY_DIRECT VERIFY_SLOT VERIFY_STARTED
-          Scripts/verify.sh 2>&1 | tee build/ci-full-verify.log
-      - name: Recheck upstream and rebuild if it advanced
-        if: inputs.mode == 'full' || inputs.mode == 'focused'
-        run: |
-          set -euo pipefail
-          unset VERIFY_DIRECT VERIFY_SLOT VERIFY_STARTED
-          target_ref="refs/heads/$TARGET_BRANCH"
-          git check-ref-format "$target_ref"
-          for refresh in 1 2 3; do
-            git fetch https://github.com/jo32/tvbox-silicon.git main
-            if git merge-base --is-ancestor FETCH_HEAD HEAD; then exit 0; fi
-            previous=$(git rev-parse HEAD)
-            # XcodeGen rewrites the tracked project and Xcode may refresh its package lock.
-            # Keep their build-time diff as evidence, then regenerate from the rebased sources.
-            git diff --binary > "build/ci-generated-before-refresh-$refresh.patch"
-            git status --short
-            git stash push -m "CI generated Xcode files before refresh $refresh" -- TVBox.xcodeproj/project.pbxproj TVBox.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved
-            git diff --quiet
-            git diff --cached --quiet
-            git rebase FETCH_HEAD
-            git fetch https://github.com/jo32/tvbox-silicon.git main
-            git merge-base --is-ancestor FETCH_HEAD HEAD
-            git push "--force-with-lease=$target_ref:$previous" origin "HEAD:$target_ref"
-            printf 'tested=%s\n' "$(git rev-parse HEAD)" > build/ci-tested-revision.txt
-            if [[ "${{ inputs.mode }}" == full ]]; then
-              Scripts/build-java-host.sh 2>&1 | tee -a build/ci-java-host.log
-              Scripts/build-script-host.sh 2>&1 | tee -a build/ci-script-host.log
-              Scripts/build-python-host.sh 2>&1 | tee -a build/ci-python-host.log
-              if ! git diff --quiet "$previous" HEAD -- Runtime/AppleRuntime Scripts/build-apple-jvm.sh Scripts/build-apple-native-bindings.sh Scripts/package-apple-runtime.sh; then
-                Scripts/package-apple-runtime.sh ios 2>&1 | tee -a build/ci-runtime-ios.log
-                Scripts/package-apple-runtime.sh tvos 2>&1 | tee -a build/ci-runtime-tvos.log
-              fi
-              Scripts/sync-apple-javahost.sh iphoneos
-              Scripts/sync-apple-javahost.sh appletvos
-              xcodegen generate
-            else
-              swift test --jobs 2 --no-parallel --filter 'ttml|TTML|lyric|Lyric|yrc|YRC|catalogAnswersParse|catalogsMergeOnlyTheSameRecording|neteaseSongsComeFromNeteaseItselfWithoutGDsBudget' 2>&1 | tee -a build/ci-lyrics-tests.log
-              ONLINE_TTML_SMOKE=1 swift test --skip-build --no-parallel --filter onlineTTMLLiveServiceFindsNetEaseAndQQOnlyTracks 2>&1 | tee -a build/ci-online-ttml-smoke.log
-            fi
-            PLAYBACK_ONLY_TESTING=PlaybackHistoryTests/MusicLyricsRenderingTests Scripts/test-playback-history.sh macOS 2>&1 | tee -a build/ci-lyrics-ui.log
-            result=$(find build/PlaybackHistory-macOS/DerivedData/Logs/Test -maxdepth 1 -name "*.xcresult" | sort | tail -1)
-            xcrun xcresulttool export attachments --path "$result" --output-path "build/lyrics-attachments-$refresh"
-            if [[ "${{ inputs.mode }}" == full ]]; then
-              Scripts/verify.sh 2>&1 | tee -a build/ci-full-verify.log
-            fi
-          done
-          git fetch https://github.com/jo32/tvbox-silicon.git main
-          git merge-base --is-ancestor FETCH_HEAD HEAD
-      - uses: actions/cache/save@v4
-        if: always() && inputs.mode == 'full' && steps.platform-cache.outputs.cache-hit != 'true'
-        with:
-          path: |
-            build/Verify-mac
-            build/Verify-ios
-            build/Verify-tv
-          key: ${{ steps.platform-cache.outputs.cache-primary-key }}
-      - uses: actions/cache/save@v4
-        if: always() && inputs.mode != 'ui' && steps.swift-cache.outputs.cache-hit != 'true'
-        with:
-          path: |
-            .build
-            build/PlaybackHistory-macOS/DerivedData
-          key: ${{ steps.swift-cache.outputs.cache-primary-key }}
-      - uses: actions/cache/restore@v4
-        if: inputs.mode == 'ui'
-        id: music-ui-cache
-        with:
-          path: |
-            build/MusicSettingsUI-macOS/DerivedData
-            build/MusicSettingsUI-iOS/DerivedData
-            build/MusicSettingsUI-tvOS/DerivedData
-          key: music-settings-ui-xcode27.2-${{ steps.revision.outputs.sha }}
-          restore-keys: music-settings-ui-xcode27.2-
-      - name: Verify AMLL address interaction on Apple platforms
-        if: inputs.mode == 'ui'
-        run: |
-          set -euo pipefail
-          xcodebuild -showsdks 2>&1 | tee build/ci-ui-sdks.log
-          xcrun simctl list runtimes 2>&1 | tee build/ci-ui-runtimes.log
-          xcrun simctl list devices available 2>&1 | tee build/ci-ui-devices.log
-          status=0
-          for platform in macOS iOS tvOS; do
-            bash Scripts/test-music-settings-ui.sh "$platform" 2>&1 | tee "build/ci-music-settings-ui-$platform.log" || status=1
-          done
+          bash Scripts/test-music-settings-ui.sh "$UI_PLATFORM" 2>&1 | tee "build/ci-music-settings-ui-$UI_PLATFORM.log"
           test "$(git rev-parse HEAD)" = "$TARGET_SHA"
-          exit "$status"
-      - name: Export address interaction screenshots
-        if: always() && inputs.mode == 'ui'
+      - name: Export interaction screenshots and test summary
+        if: always()
+        timeout-minutes: 2
         run: |
-          for platform in macOS iOS tvOS; do
-            result="build/MusicSettingsUI-$platform/Results.xcresult"
-            if [ -d "$result" ]; then
-              xcrun xcresulttool export attachments --path "$result" --output-path "build/music-settings-ui-attachments-$platform"
-            fi
-          done
-      - uses: actions/cache/save@v4
-        if: always() && inputs.mode == 'ui' && steps.music-ui-cache.outputs.cache-hit != 'true'
-        with:
-          path: |
-            build/MusicSettingsUI-macOS/DerivedData
-            build/MusicSettingsUI-iOS/DerivedData
-            build/MusicSettingsUI-tvOS/DerivedData
-          key: ${{ steps.music-ui-cache.outputs.cache-primary-key }}
-      - name: Save verification evidence
+          set -euo pipefail
+          result="build/MusicSettingsUI-$UI_PLATFORM/Results.xcresult"
+          if [ -d "$result" ]; then
+            xcrun xcresulttool export attachments --path "$result" --output-path "build/music-settings-ui-attachments-$UI_PLATFORM"
+            xcrun xcresulttool get test-results summary --path "$result" > "build/ci-music-settings-summary-$UI_PLATFORM.json"
+          else
+            echo 'No completed xcresult bundle; inspect the build/launch log.'
+          fi
+      - name: Upload evidence before caching build products
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: music-ttml-evidence
+          name: music-address-ui-${{ matrix.platform }}
           path: |
             build/ci-*.log
-            build/ci-generated-before-refresh-*.patch
             build/ci-tested-revision.txt
-            build/verify-*.log
-            build/lyrics-*.png
-            build/lyrics-attachments
-            build/lyrics-attachments-*
+            build/ci-music-settings-summary-*.json
             build/MusicSettingsUI-*/Results.xcresult
             build/MusicSettingsUI-*/destination.txt
             build/music-settings-ui-attachments-*
-            ~/Library/Caches/tvbox-verify/runs.log
-          if-no-files-found: ignore
+          if-no-files-found: warn
           retention-days: 14
+      - uses: actions/cache/save@v4
+        if: always() && steps.interaction.outcome != 'skipped' && steps.ui-cache.outputs.cache-hit != 'true'
+        timeout-minutes: 3
+        with:
+          path: build/MusicSettingsUI-${{ matrix.platform }}/DerivedData
+          key: ${{ steps.ui-cache.outputs.cache-primary-key }}
