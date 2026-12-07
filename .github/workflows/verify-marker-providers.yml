@@ -61,6 +61,27 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Prefer the audited Xcode toolchain when installed
+        run: |
+          set -euo pipefail
+          mkdir -p build/lyrics-evidence
+          selected_developer=""
+          for app in /Applications/Xcode*.app; do
+            developer="$app/Contents/Developer"
+            [[ -x "$developer/usr/bin/xcodebuild" ]] || continue
+            if ! version=$(DEVELOPER_DIR="$developer" xcodebuild -version 2>&1); then
+              printf '%s\nUnavailable: %s\n\n' "$developer" "$version" | tee -a build/lyrics-evidence/installed-xcodes.log
+              continue
+            fi
+            printf '%s\n%s\n\n' "$developer" "$version" | tee -a build/lyrics-evidence/installed-xcodes.log
+            if [[ "$version" == $'Xcode 27.2\nBuild version 27B52' && -z "$selected_developer" ]]; then
+              selected_developer="$developer"
+            fi
+          done
+          if [[ -n "$selected_developer" ]]; then
+            echo "DEVELOPER_DIR=$selected_developer" >> "$GITHUB_ENV"
+          fi
+
       - name: Verify revision, upstream ancestry and available toolchain
         id: revision
         run: |
@@ -106,6 +127,18 @@ jobs:
         env:
           VERIFY_MODE: ${{ inputs.mode }}
           VERIFY_RUNNER: ${{ inputs.runner }}
+
+      - name: Upload toolchain diagnostics before building
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: music-lyrics-toolchain-${{ inputs.target_sha }}-${{ github.run_attempt }}
+          path: |
+            build/lyrics-evidence/revision.txt
+            build/lyrics-evidence/toolchain.log
+            build/lyrics-evidence/installed-xcodes.log
+          if-no-files-found: ignore
+          retention-days: 14
 
       - uses: actions/setup-python@v5
         with:
@@ -198,7 +231,7 @@ jobs:
                   wanted = {"arm64", "x86_64"} if item["SupportedPlatform"] == "macos" else {"arm64"}
                   if not wanted.issubset(archs):
                       raise RuntimeError(f"Missing architectures in {directory}: {archs}")
-                  subprocess.run(["xcrun", "lipo", "-verify_arch", *archs, str(library)], check=True)
+                  subprocess.run(["xcrun", "lipo", str(library), "-verify_arch", *archs], check=True)
                   members_by_arch = {}
                   with tempfile.TemporaryDirectory(prefix="lyrics-media-") as scratch:
                       for arch in archs:
@@ -470,7 +503,7 @@ jobs:
             test -s "$out/include/jni_md.h"
             cmp Runtime/AppleRuntime/runtime-version "$out/runtime-version"
             CONFIGURATION=Release Scripts/check-apple-runtime.sh "$out"
-            xcrun lipo -verify_arch arm64 "$out/lib/libTVAppleRuntime.a"
+            xcrun lipo "$out/lib/libTVAppleRuntime.a" -verify_arch arm64
             xcrun ar -t "$out/lib/libTVAppleRuntime.a" > "build/lyrics-evidence/runtime-$platform-archive.txt"
             test -s "build/lyrics-evidence/runtime-$platform-archive.txt"
             shasum -a 256 "$out/lib/libTVAppleRuntime.a" "$out/Resources/lib/lib/modules" "$out/runtime-version" \
