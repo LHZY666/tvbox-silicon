@@ -100,7 +100,8 @@ jobs:
             echo "::error::target_sha does not contain upstream main ($upstream). Update the feature branch outside CI, push it normally, then dispatch its new exact SHA. CI will not rebase or push."
             exit 1
           fi
-          if [[ "$(uname -m)" != arm64 ]]; then
+          # Isolated UI acceptance omits the ARM-only JAR/Python runtime recipes.
+          if [[ "$VERIFY_MODE" != ui && "$(uname -m)" != arm64 ]]; then
             echo '::error::The Apple runtime recipes require an arm64 Mac. Select xcode-27 or an arm64 GitHub-hosted macOS runner.'
             exit 1
           fi
