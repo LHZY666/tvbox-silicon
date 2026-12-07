@@ -13,7 +13,7 @@ on:
         required: true
         default: focused
         type: choice
-        options: [focused, full]
+        options: [ui, focused, full]
       live_ttml:
         description: Also smoke-test real NetEase/QQ automatic TTML and manual search/download
         required: true
@@ -259,13 +259,14 @@ jobs:
           key: ${{ steps.media-cache.outputs.cache-primary-key }}
 
       - name: Run Swift lyrics regression tests
+        if: inputs.mode != 'ui'
         run: |
           set -euo pipefail
           swift test --jobs "$JOBS" --no-parallel --filter 'ttml|TTML|lyric|Lyric|yrc|YRC|qrc|QRC' \
             2>&1 | tee build/lyrics-evidence/swift-lyrics.log
 
       - name: Smoke-test live automatic TTML and manual search/download
-        if: inputs.live_ttml
+        if: inputs.live_ttml && inputs.mode != 'ui'
         env:
           ONLINE_TTML_SMOKE: '1'
         run: |
@@ -276,6 +277,7 @@ jobs:
 
       - name: Run native lyric rendering tests
         id: native_lyrics
+        if: inputs.mode != 'ui'
         continue-on-error: true
         run: |
           set -euo pipefail
