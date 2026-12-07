@@ -20,11 +20,11 @@ on:
         default: false
         type: boolean
       runner:
-        description: xcode-27 last ran successfully on this fork; macos-latest is a hosted fallback
+        description: xcode-27 or hosted macOS; Intel avoids the current arm64 capacity constraint
         required: true
         default: xcode-27
         type: choice
-        options: [xcode-27, macos-latest]
+        options: [xcode-27, macos-latest, macos-26-intel]
 
 permissions:
   contents: read
