@@ -231,7 +231,9 @@ jobs:
                   wanted = {"arm64", "x86_64"} if item["SupportedPlatform"] == "macos" else {"arm64"}
                   if not wanted.issubset(archs):
                       raise RuntimeError(f"Missing architectures in {directory}: {archs}")
-                  subprocess.run(["xcrun", "lipo", str(library), "-verify_arch", *archs], check=True)
+                  actual_archs = subprocess.check_output(["xcrun", "lipo", "-archs", str(library)], text=True).split()
+                  if set(actual_archs) != set(archs):
+                      raise RuntimeError(f"Archive architectures disagree with Info.plist: {library}: {actual_archs} != {archs}")
                   members_by_arch = {}
                   with tempfile.TemporaryDirectory(prefix="lyrics-media-") as scratch:
                       for arch in archs:
@@ -503,7 +505,7 @@ jobs:
             test -s "$out/include/jni_md.h"
             cmp Runtime/AppleRuntime/runtime-version "$out/runtime-version"
             CONFIGURATION=Release Scripts/check-apple-runtime.sh "$out"
-            xcrun lipo "$out/lib/libTVAppleRuntime.a" -verify_arch arm64
+            test "$(xcrun lipo -archs "$out/lib/libTVAppleRuntime.a")" = arm64
             xcrun ar -t "$out/lib/libTVAppleRuntime.a" > "build/lyrics-evidence/runtime-$platform-archive.txt"
             test -s "build/lyrics-evidence/runtime-$platform-archive.txt"
             shasum -a 256 "$out/lib/libTVAppleRuntime.a" "$out/Resources/lib/lib/modules" "$out/runtime-version" \
