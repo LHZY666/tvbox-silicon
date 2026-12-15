@@ -345,6 +345,91 @@ import Testing
         await proxy.stop()
     }
 
+    @Test func diskCacheSeeksReadTheRequestedSegmentsAfterWrapping() async throws {
+        let bodies = (0..<9).map { Data(repeating: UInt8(65 + $0), count: 64) }
+        let text = "#EXTM3U\n#EXT-X-TARGETDURATION:10\n" + bodies.indices.map { "#EXTINF:10,\ns\($0).ts\n" }.joined() + "#EXT-X-ENDLIST\n"
+        var replies: [String: HLSUpstream.Reply] = ["/index.m3u8": .body(Data(text.utf8), "application/vnd.apple.mpegurl")]
+        for index in bodies.indices { replies["/s\(index).ts"] = .body(bodies[index], "video/mp2t") }
+        let id = HLSUpstream.add(replies)
+        let proxy = HLSProxy(headers: [:])
+        await proxy.useDiskCache(PlaybackDiskCache(bytes: 128))
+        let address = try await proxy.start(url: URL(string: "http://hlsproxy.test/\(id)/index.m3u8")!)
+        let segments = segmentAddresses(in: try await get(address).0)
+        try #require(segments.count == bodies.count)
+        #expect(try await get(segments[0]).0 == bodies[0])
+        try await eventually { await proxy.cachedSegmentCount == 2 }
+        #expect(try await get(segments[1]).0 == bodies[1])
+        for index in 2...3 {
+            #expect(try await get(segments[index]).0 == bodies[index])
+            try await eventually {
+                let cached = await proxy.cachedSegmentCount
+                return cached == 2 && HLSUpstream.started(id, path: "/s\(index + 1).ts") == 1
+            }
+        }
+        // Segments 3 and 4 now occupy the bytes previously used by segments 1 and 2.
+        #expect(try await get(segments[1]).0 == bodies[1])
+        try await eventually {
+            let cached = await proxy.cachedSegmentCount
+            return cached == 2 && HLSUpstream.started(id, path: "/s3.ts") == 2
+        }
+        #expect(try await get(segments[2]).0 == bodies[2])
+        #expect(HLSUpstream.started(id, path: "/s1.ts") == 2)
+        #expect(HLSUpstream.started(id, path: "/s2.ts") == 2)
+        // A forward seek beyond the prefetched window starts a new window at the requested segment.
+        #expect(try await get(segments[7]).0 == bodies[7])
+        try await eventually { await proxy.cachedSegmentCount == 1 }
+        #expect(try await get(segments[8]).0 == bodies[8])
+        #expect(HLSUpstream.started(id, path: "/s8.ts") == 1)
+        await proxy.stop()
+    }
+
+    @Test(arguments: [false, true]) func liveOwnershipClearsDiskCacheForKnownSegments(sharedPlaylist: Bool) async throws {
+        let mime = "application/vnd.apple.mpegurl"
+        let master = Data("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000\nvod.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=2000000\nlive.m3u8\n".utf8)
+        let media = "#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXTINF:10,\nshared.ts\n#EXTINF:10,\ncached.ts\n#EXTINF:10,\npending.ts\n#EXTINF:10,\nlater.ts\n"
+        let fresh = Data(repeating: 0x43, count: 64)
+        var replies: [String: HLSUpstream.Reply] = [
+            "/master.m3u8": .body(master, mime),
+            "/vod.m3u8": .body(Data((media + "#EXT-X-ENDLIST\n").utf8), mime),
+            "/live.m3u8": .body(Data(media.utf8), mime),
+            "/shared.ts": .body(Self.ts, "video/mp2t"),
+            "/cached.ts": .body(Data(repeating: 0x42, count: 64), "video/mp2t"),
+            "/pending.ts": .endless(Self.ts),
+            "/later.ts": .body(Self.ts, "video/mp2t")
+        ]
+        let id = HLSUpstream.add(replies)
+        let proxy = HLSProxy(headers: [:])
+        await proxy.useDiskCache(PlaybackDiskCache(bytes: 1 << 20))
+        let address = try await proxy.start(url: URL(string: "http://hlsproxy.test/\(id)/master.m3u8")!)
+        let renditions = segmentAddresses(in: try await get(address).0)
+        try #require(renditions.count == 2)
+        let original = segmentAddresses(in: try await get(renditions[0]).0)
+        try #require(original.count == 4)
+        #expect(try await get(original[0]).0 == Self.ts)
+        try await eventually {
+            let cached = await proxy.cachedSegmentCount
+            return cached == 1 && HLSUpstream.started(id, path: "/pending.ts") == 1
+        }
+        // Either the same playlist loses ENDLIST, or a live rendition claims the same segment URLs.
+        replies["/cached.ts"] = .body(fresh, "video/mp2t")
+        if !sharedPlaylist { replies["/vod.m3u8"] = .body(Data(media.utf8), mime) }
+        HLSUpstream.set(id, replies)
+        let live = try await get(renditions[sharedPlaylist ? 1 : 0]).0
+        let segments = segmentAddresses(in: live)
+        try #require(segments == original)
+        #expect(!String(decoding: live, as: UTF8.self).contains("#EXT-X-ENDLIST"))
+        try await eventually { HLSUpstream.stopped(id, path: "/pending.ts") }
+        #expect(await proxy.cachedSegmentCount == 0)
+        #expect(try await get(segments[0]).0 == Self.ts)
+        #expect(try await get(segments[1]).0 == fresh)
+        try await Task.sleep(for: .milliseconds(250))
+        #expect(await proxy.cachedSegmentCount == 0)
+        #expect(HLSUpstream.started(id, path: "/cached.ts") == 2)
+        #expect(HLSUpstream.started(id, path: "/pending.ts") == 1)
+        #expect(HLSUpstream.started(id, path: "/later.ts") == 0)
+        await proxy.stop()
+    }
+
     @Test func stoppingCancelsPendingDiskReadAhead() async throws {
         let text = "#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXTINF:10,\na.ts\n#EXTINF:10,\nb.ts\n#EXT-X-ENDLIST\n"
         let id = HLSUpstream.add(["/index.m3u8": .body(Data(text.utf8), "application/vnd.apple.mpegurl"),
