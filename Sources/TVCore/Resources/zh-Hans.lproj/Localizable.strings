@@ -1793,6 +1793,11 @@
 "Subtitle Files" = "字幕文件";
 "Secondary Subtitles" = "副字幕";
 "Player Engine" = "播放内核";
+"Disabled" = "禁用";
+"Disk Read-Ahead" = "磁盘预缓存";
+"Disk Read-Ahead · %@" = "磁盘预缓存 · %@";
+"Cache Size" = "缓存大小";
+"Each player buffers the current on-demand video on disk up to the selected size. Live streams, disabled caching and low disk space use memory buffering. Stopping playback frees the disk space." = "播放时，各播放器按所选容量上限将当前点播视频提前缓冲到磁盘。直播、禁用缓存或磁盘空间不足时使用内存缓冲，停止播放后释放磁盘空间。";
 "Add Secondary Subtitles from Address" = "从网址添加副字幕";
 "Search Secondary Subtitles" = "搜索副字幕";
 "%@ (loading)" = "%@（加载中）";

@@ -7,7 +7,7 @@ public enum PlayerEngine: String, CaseIterable, Sendable {
     case automatic
     /// AVPlayer for everything, as before mpv: such files play converted.
     case avPlayer = "avplayer"
-    /// mpv for every file the app repackages (MKV and the other formats AVPlayer can't open itself).
+    /// mpv for supported on-demand files and HLS, using the app's sources for headers and buffering.
     case mpv
 
     public static let key = "player.engine"

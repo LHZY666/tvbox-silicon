@@ -1790,6 +1790,11 @@
 "Subtitle Files" = "字幕ファイル";
 "Secondary Subtitles" = "第2字幕";
 "Player Engine" = "再生エンジン";
+"Disabled" = "無効";
+"Disk Read-Ahead" = "ディスクへの先読み";
+"Disk Read-Ahead · %@" = "ディスクへの先読み · %@";
+"Cache Size" = "キャッシュサイズ";
+"Each player buffers the current on-demand video on disk up to the selected size. Live streams, disabled caching and low disk space use memory buffering. Stopping playback frees the disk space." = "各プレーヤーは再生中のオンデマンド動画を指定した容量までディスクに先読みします。ライブ配信、キャッシュ無効時、ディスク容量不足時はメモリを使います。再生を停止するとディスク領域が解放されます。";
 "Add Secondary Subtitles from Address" = "アドレスから第2字幕を追加";
 "Search Secondary Subtitles" = "第2字幕を検索";
 "%@ (loading)" = "%@（読み込み中）";
