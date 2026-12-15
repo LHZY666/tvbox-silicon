@@ -1,0 +1,153 @@
+name: Playback disk cache checks
+on:
+  push:
+    branches: [ci/player-disk-precache]
+permissions:
+  contents: read
+jobs:
+  apple:
+    if: github.repository == 'LHZY666/tvbox-silicon'
+    runs-on: macos-26
+    timeout-minutes: 360
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
+      APP_DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+      JOBS: 3
+      MODE: review
+      SUBJECT: 12a2c996334570b113ca679a4e5ca304073d2528
+      BASE: 060f147b2732d6115f239ed3cffebc2cdef5712f
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Confirm sources
+        id: prepare
+        run: |
+          set -euo pipefail
+          mkdir evidence
+          git remote add upstream https://github.com/jo32/tvbox-silicon.git
+          git fetch upstream main
+          if [[ "$MODE" == runtimes ]]; then
+            git merge-base --is-ancestor "$BASE" "$SUBJECT"
+          else
+            git merge-base --is-ancestor upstream/main "$SUBJECT"
+          fi
+          git diff --exit-code "$SUBJECT" -- . ':(exclude).github'
+          git show -s --format='%h %s' "$SUBJECT"
+          test "$(uname -m)" = arm64
+          xcodebuild -version | tee evidence/xcode.txt
+          echo "xcode=$(xcodebuild -version | shasum -a 256 | cut -c1-16)" >> "$GITHUB_OUTPUT"
+          DEVELOPER_DIR="$APP_DEVELOPER_DIR" xcodebuild -version | tee evidence/app-xcode.txt
+          DEVELOPER_DIR="$APP_DEVELOPER_DIR" xcrun swift -version | tee evidence/app-swift.txt
+          python3 -c 'import pathlib,re; text=pathlib.Path("evidence/app-swift.txt").read_text(); match=re.search(r"Swift version (\d+)\.(\d+)", text); assert match and tuple(map(int, match.groups())) >= (6,3), text'
+          xcrun simctl list runtimes
+          # The mpv AVFoundation output needs this declaration, absent from the Xcode 16 SDKs.
+          printf '#import <CoreVideo/CoreVideo.h>\nCGColorSpaceRef probe(CVImageBufferRef b) { return CVImageBufferGetColorSpace(b); }\n' | \
+            xcrun clang -x objective-c -fsyntax-only -Werror=implicit-function-declaration \
+              -target arm64-apple-ios17.0 -isysroot "$(xcrun --sdk iphoneos --show-sdk-path)" -
+          df -h .
+      - uses: actions/cache/restore@v4
+        if: env.MODE != 'runtimes'
+        id: libs
+        with:
+          path: |
+            ~/Library/Caches/tvbox-ffmpeg/*/FFmpeg.xcframework
+            ~/Library/Caches/tvbox-libass/*/LibASS.xcframework
+            ~/Library/Caches/tvbox-sherpa-onnx/*/SherpaOnnx.xcframework
+            ~/Library/Caches/tvbox-mpv/*/MPV.xcframework
+          key: disk-cache-v2-${{ runner.arch }}-${{ steps.prepare.outputs.xcode }}-${{ hashFiles('Scripts/build-apple-*.sh', 'Scripts/sherpa-onnx-extras/*', 'Vendor/MPV/patches/*') }}
+      - run: brew install autoconf automake libtool pkgconf cmake ninja xcodegen
+      - name: Prepare TVCore dependencies
+        if: env.MODE != 'runtimes'
+        run: |
+          set -eo pipefail
+          for lib in sherpa-onnx ffmpeg libass mpv; do
+            Scripts/build-apple-"$lib".sh > "evidence/$lib.log" 2>&1 || { tail -40 "evidence/$lib.log"; exit 1; }
+            tail -2 "evidence/$lib.log"
+          done
+          python3 - <<'PY' | tee evidence/media-artifacts.txt
+          import pathlib
+          import plistlib
+          for name in ("FFmpeg", "LibASS", "MPV", "SherpaOnnx"):
+              path = pathlib.Path("Vendor") / name / f"{name}.xcframework"
+              info = plistlib.loads((path / "Info.plist").read_bytes())
+              print(f"{name}: {path.resolve()}")
+              for library in info["AvailableLibraries"]:
+                  binary = path / library["LibraryIdentifier"] / library["LibraryPath"]
+                  assert binary.is_file(), binary
+                  print(f"  {library['LibraryIdentifier']}: {binary.stat().st_size} bytes")
+          PY
+          df -h .
+      - uses: actions/cache/save@v4
+        if: env.MODE != 'runtimes' && steps.libs.outputs.cache-hit != 'true'
+        with:
+          path: |
+            ~/Library/Caches/tvbox-ffmpeg/*/FFmpeg.xcframework
+            ~/Library/Caches/tvbox-libass/*/LibASS.xcframework
+            ~/Library/Caches/tvbox-sherpa-onnx/*/SherpaOnnx.xcframework
+            ~/Library/Caches/tvbox-mpv/*/MPV.xcframework
+          key: ${{ steps.libs.outputs.cache-primary-key }}
+      - name: Focused playback tests
+        if: env.MODE == 'baseline' || env.MODE == 'focus' || env.MODE == 'review'
+        env:
+          DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+        run: |
+          set -eo pipefail
+          swift test --jobs 3 --no-parallel -Xswiftc -parse-as-library --filter 'PlaybackDisk|CloudStreamsTests|CloudBufferPlan|HLSProxyTests|MPVShutdownTests|RemuxShutdownTests' > evidence/swift.log 2>&1 || { grep ': error:' evidence/swift.log | sort -u | head -50 || true; tail -25 evidence/swift.log; exit 1; }
+          tail -10 evidence/swift.log
+      - uses: actions/setup-java@v4
+        if: env.MODE == 'verify' || env.MODE == 'runtimes'
+        with:
+          distribution: temurin
+          java-version: '19'
+      - uses: actions/cache/restore@v4
+        if: env.MODE == 'verify' || env.MODE == 'runtimes'
+        id: runtimes
+        with:
+          path: |
+            build/AppleRuntime
+            build/JavaHost
+            build/ScriptHost
+            build/PythonHost
+            ~/.m2/repository
+          key: disk-runtime-v1-${{ runner.arch }}-${{ steps.prepare.outputs.xcode }}-${{ hashFiles('Runtime/**', 'Scripts/*apple*.sh', 'Scripts/*host*.sh') }}
+      - name: Prepare application runtimes
+        if: env.MODE == 'verify' || env.MODE == 'runtimes'
+        run: |
+          brew install uv
+          bash .github/disk-cache/prepare-verify.sh
+      - uses: actions/cache/save@v4
+        if: (env.MODE == 'verify' || env.MODE == 'runtimes') && steps.runtimes.outputs.cache-hit != 'true'
+        with:
+          path: |
+            build/AppleRuntime
+            build/JavaHost
+            build/ScriptHost
+            build/PythonHost
+            ~/.m2/repository
+          key: ${{ steps.runtimes.outputs.cache-primary-key }}
+      - name: Full repository verification
+        if: env.MODE == 'verify'
+        env:
+          DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+        run: |
+          set -o pipefail
+          Scripts/verify.sh 2>&1 | tee evidence/verify.log
+      - name: Capture playback settings on each platform
+        if: env.MODE == 'screens' || env.MODE == 'review'
+        env:
+          DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+        run: bash .github/disk-cache/screens.sh
+      - name: Collect build logs
+        if: always()
+        run: |
+          cp build/verify-*.log evidence/ 2>/dev/null || true
+          cp ~/Library/Caches/tvbox-verify/runs.log evidence/verify-runs.log 2>/dev/null || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: disk-cache-review
+          path: evidence/
+          retention-days: 5
