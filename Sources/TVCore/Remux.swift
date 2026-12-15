@@ -58,7 +58,7 @@ public enum Remux {
         catch { await original.close(); throw error }
         let loading = Task { await SubtitleFile.load(subtitles, headers: headers, session: subtitleSession) }
         let session = RemuxSession(source: source, device: device, copyingPicture: copyingPicture)
-        do { try await session.open() } catch { loading.cancel(); throw error }
+        do { try await session.open() } catch { loading.cancel(); await session.closeAndWait(); throw error }
         session.add(await waiting(for: loading, atMost: subtitleGrace))
         if let translator { await session.addTranslations(translator) }
         RemuxStore.shared.add(session)
@@ -66,7 +66,8 @@ public enum Remux {
             let base = try await RemuxServer.shared.base()
             return base.appending(path: "\(session.id)/master.m3u8")
         } catch {
-            RemuxStore.shared.remove(session.id)?.close()
+            _ = RemuxStore.shared.remove(session.id)
+            await session.closeAndWait()
             throw error
         }
     }
@@ -221,7 +222,13 @@ public enum Remux {
     /// Stops reading and writing the file behind `url`.
     public static func stop(_ url: URL) {
         guard let id = identifier(url) else { return }
-        RemuxStore.shared.remove(id)?.close()
+        RemuxStore.shared.stop(id)
+    }
+
+    /// Stops the stream and waits for a file's source to close, including a previous synchronous `stop`.
+    public static func stopAndWait(for url: URL) async {
+        guard let id = identifier(url) else { return }
+        await RemuxStore.shared.stop(id)?.closeAndWait()
     }
 
     public static func transfer(for url: URL) -> (received: Int64, host: String?)? {
@@ -652,22 +659,50 @@ final class RemuxStore: @unchecked Sendable {
     static let shared = RemuxStore()
     private let lock = NSLock()
     private var sessions: [String: any RemuxStored] = [:]
+    private var closing: [String: RemuxSession] = [:]
     private var order: [String] = []
 
     func add(_ session: any RemuxStored) {
         let retired: [any RemuxStored] = lock.withLock {
             sessions[session.id] = session; order.append(session.id)
             var old: [any RemuxStored] = []
-            while order.count > 3 { if let value = sessions.removeValue(forKey: order.removeFirst()) { old.append(value) } }
+            while order.count > 3 {
+                if let value = sessions.removeValue(forKey: order.removeFirst()) {
+                    if let file = value as? RemuxSession { closing[file.id] = file }
+                    old.append(value)
+                }
+            }
             return old
         }
-        retired.forEach { $0.close() }
+        retired.forEach(close)
     }
     func session(_ id: String) -> RemuxSession? { lock.withLock { sessions[id] as? RemuxSession } }
     func segmented(_ id: String) -> HLSRemuxSession? { lock.withLock { sessions[id] as? HLSRemuxSession } }
     func live(_ id: String) -> FLVLiveSession? { lock.withLock { sessions[id] as? FLVLiveSession } }
     func stream(_ id: String) -> (any SegmentedStream)? { lock.withLock { sessions[id] as? any SegmentedStream } }
     func contains(_ id: String) -> Bool { lock.withLock { sessions[id] != nil } }
+    @discardableResult func stop(_ id: String) -> RemuxSession? {
+        let (retired, startsClose): ((any RemuxStored)?, Bool) = lock.withLock {
+            if let file = closing[id] { return (file, false) }
+            order.removeAll { $0 == id }
+            let retired = sessions.removeValue(forKey: id)
+            if let file = retired as? RemuxSession { closing[id] = file }
+            return (retired, true)
+        }
+        guard let retired else { return nil }
+        if startsClose { close(retired) }
+        return retired as? RemuxSession
+    }
+
+    private func close(_ retired: any RemuxStored) {
+        retired.close()
+        guard let file = retired as? RemuxSession else { return }
+        Task {
+            await file.closeAndWait()
+            lock.withLock { closing[file.id] = nil }
+        }
+    }
+
     func remove(_ id: String) -> (any RemuxStored)? {
         lock.withLock {
             order.removeAll { $0 == id }

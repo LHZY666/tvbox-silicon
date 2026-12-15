@@ -35,6 +35,8 @@ public final class MPVPlayer: @unchecked Sendable {
     private var handle: OpaquePointer?
     private let events = DispatchQueue(label: "com.tvbox.yingxia.mpv.events")
     private let lock = NSLock()
+    /// Kept after `handle` is cleared, so every waiter includes the sources' asynchronous cleanup.
+    private var shutdown: Task<Void, Never>?
     /// Byte sources `load(_:name:start:)` gave mpv, by the identifier in their `yingxia://` address.
     private var sources: [String: RemuxSource] = [:]
     /// The properties `observeText` asked for, so one without a value is still reported as text.
@@ -109,20 +111,38 @@ public final class MPVPlayer: @unchecked Sendable {
     /// Shuts mpv down; safe to call twice. Commands and property reads return nothing from here on. The core is
     /// destroyed on the event queue, after any event drain that is still running (it must not overlap one).
     public func stop() {
-        lock.lock()
-        let mpv = handle
-        handle = nil
-        lock.unlock()
-        guard let mpv else { return }
-        mpv_set_wakeup_callback(mpv, nil, nil)
-        let opened = lock.withLock { () -> [RemuxSource] in defer { sources = [:] }; return Array(sources.values) }
-        let address = Int(bitPattern: UnsafeRawPointer(mpv))
-        events.async {
-            guard let pointer = UnsafeMutableRawPointer(bitPattern: address) else { return }
-            mpv_terminate_destroy(OpaquePointer(pointer))
-            // Closed once mpv, which may still be reading them, is gone.
-            Task { for source in opened { await source.close() } }
+        lock.withLock {
+            let mpv = handle
+            let opened = Array(sources.values)
+            guard mpv != nil || !opened.isEmpty else { return }
+            handle = nil; sources = [:]
+            if let mpv { mpv_set_wakeup_callback(mpv, nil, nil) }
+            let address = mpv.map { Int(bitPattern: UnsafeRawPointer($0)) }
+            let events = events, previous = shutdown
+            shutdown = Task.detached {
+                if let address {
+                    await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                        events.async {
+                            if let pointer = OpaquePointer(bitPattern: address) { mpv_terminate_destroy(pointer) }
+                            continuation.resume()
+                        }
+                    }
+                }
+                await previous?.value
+                // Closed once mpv, which may still be reading them, is gone.
+                for source in opened { await source.close() }
+            }
         }
+    }
+
+    /// Returns after the core is destroyed and every source is closed, including a stop already in progress.
+    /// Cancellation of a waiter leaves cleanup running and waits for it before the source can be reused.
+    public func stopAndWait() async {
+        stop()
+        let work = lock.withLock { shutdown }
+        await work?.value
+        // The native stream callbacks hold an unretained pointer to this player until destruction finishes.
+        withExtendedLifetime(self) {}
     }
 
     /// Plays `source` through mpv's stream callbacks: a file, an HTTP link with its headers and renewal, or a drive's
