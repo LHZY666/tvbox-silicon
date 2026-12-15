@@ -311,6 +311,7 @@ struct CloudRemuxSource: RemuxSource {
     func read(at offset: Int64, count: Int) async throws -> Data { try await stream.read(at: Int(offset), count: count) }
     var transfer: (received: Int64, host: String?)? { (stream.counter.value, stream.host) }
     func learned(duration seconds: Double) async { await stream.setDuration(seconds) }
+    func useDiskCache(_ policy: PlaybackDiskCache) async { await stream.useDiskCache(policy) }
     func close() async { await stream.clear() }
 }
 
@@ -326,6 +327,7 @@ public final class SharedRemuxSource: RemuxSource, @unchecked Sendable {
     public func read(at offset: Int64, count: Int) async throws -> Data { try await base.read(at: offset, count: count) }
     public var transfer: (received: Int64, host: String?)? { base.transfer }
     public func learned(duration seconds: Double) async { await base.learned(duration: seconds) }
+    public func useDiskCache(_ policy: PlaybackDiskCache) async { await base.useDiskCache(policy) }
     /// The repackaged file plays now: closing it closes the stream.
     public func adopt() { lock.withLock { adopted = true } }
     public func close() async {
