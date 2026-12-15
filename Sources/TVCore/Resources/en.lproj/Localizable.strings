@@ -1817,7 +1817,7 @@
 "Disk Read-Ahead" = "Disk Read-Ahead";
 "Disk Read-Ahead · %@" = "Disk Read-Ahead · %@";
 "Cache Size" = "Cache Size";
-"Each player buffers the current on-demand video on disk up to the selected size. Live streams, disabled caching and low disk space use memory buffering. Stopping playback frees the disk space." = "Each player buffers the current on-demand video on disk up to the selected size. Live streams, disabled caching and low disk space use memory buffering. Stopping playback frees the disk space.";
+"Each player buffers the current on-demand video on disk up to the selected size. Live streams keep their existing buffering behavior. When caching is disabled or disk space is low, playback uses memory buffering. Stopping playback frees the disk space." = "Each player buffers the current on-demand video on disk up to the selected size. Live streams keep their existing buffering behavior. When caching is disabled or disk space is low, playback uses memory buffering. Stopping playback frees the disk space.";
 "Add Secondary Subtitles from Address" = "Add Secondary Subtitles from Address";
 "Search Secondary Subtitles" = "Search Secondary Subtitles";
 "%@ (loading)" = "%@ (loading)";
