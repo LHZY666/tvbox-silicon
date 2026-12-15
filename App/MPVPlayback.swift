@@ -86,14 +86,30 @@ final class MPVPlayback {
 
     /// Starts playing `source` (closed by the player when it stops) from `start` seconds.
     func start(_ source: RemuxSource, name: String, start: Double?, speed: Float, volume: Float, muted: Bool) throws {
+        do {
+            try start(start: start, speed: speed, volume: volume, muted: muted) { player in
+                player.load(source, name: name, start: start)
+            }
+        } catch {
+            Task { await source.close() }
+            throw error
+        }
+    }
+
+    /// Starts a local, app-proxied HLS stream from `start` seconds.
+    func start(_ url: URL, start: Double?, speed: Float, volume: Float, muted: Bool) throws {
+        try start(start: start, speed: speed, volume: volume, muted: muted) { player in
+            player.load(url, start: start)
+        }
+    }
+
+    private func start(start: Double?, speed: Float, volume: Float, muted: Bool,
+                       load: (MPVPlayer) -> Void) throws {
         layer.videoGravity = .resizeAspect
         layer.backgroundColor = CGColor(gray: 0, alpha: 1)
         let player = MPVPlayer(layer: layer)
         player.onEvent = { [weak self] event in Task { @MainActor in self?.handle(event) } }
-        do { try player.start(logLevel: MPVPlayer.traces ? "v" : "info") } catch {
-            Task { await source.close() }
-            throw error
-        }
+        try player.start(logLevel: MPVPlayer.traces ? "v" : "info")
         self.player = player
         self.speed = speed
         player.setProperty("speed", String(speed))
@@ -106,8 +122,8 @@ final class MPVPlayback {
         for flag in ["pause", "paused-for-cache", "eof-reached"] { player.observe(flag, flag: true) }
         player.observe("duration")
         player.observeText("track-list")
-        Diagnostics.shared.record(.info, "mpv", "load api=\(MPVPlayer.clientAPI) start=\(Int(start ?? 0))s length=\(source.length)")
-        player.load(source, name: name, start: start)
+        Diagnostics.shared.record(.info, "mpv", "load api=\(MPVPlayer.clientAPI) start=\(Int(start ?? 0))s")
+        load(player)
         // The position, four times a second: observing `time-pos` would wake every view on each frame.
         clock = Task { [weak self] in
             var ticks = 0
