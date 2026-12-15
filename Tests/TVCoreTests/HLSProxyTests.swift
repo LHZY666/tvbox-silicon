@@ -23,8 +23,18 @@ import Testing
         return (data, try #require(response as? HTTPURLResponse))
     }
     private func segmentAddress(in playlist: Data) throws -> URL {
-        let line = try #require(String(decoding: playlist, as: UTF8.self).split(separator: "\n").first { $0.hasPrefix("http://127.0.0.1") })
-        return try #require(URL(string: String(line)))
+        try #require(segmentAddresses(in: playlist).first)
+    }
+    private func segmentAddresses(in playlist: Data) -> [URL] {
+        String(decoding: playlist, as: UTF8.self).split(separator: "\n")
+            .filter { $0.hasPrefix("http://127.0.0.1") }.compactMap { URL(string: String($0)) }
+    }
+    private func eventually(_ condition: () async -> Bool) async throws {
+        for _ in 0..<250 {
+            if await condition() { return }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        try #require(await condition())
     }
 
     @Test func detectsTransportStreamAfterAnUnalignedPrefix() {
@@ -68,6 +78,14 @@ import Testing
         let proxy = HLSProxy(headers: [:])
         await #expect(throws: HLSProxy.Failure.status(404)) {
             _ = try await proxy.start(url: URL(string: "http://hlsproxy.test/\(id)/missing.m3u8")!, patience: .adFiltering)
+        }
+    }
+
+    @Test func optionalPlaybackRequiresAnHLSResponse() async throws {
+        let id = HLSUpstream.add(["/index.m3u8": .body(Data("<html>Not a video</html>".utf8), "text/html")])
+        let proxy = HLSProxy(headers: [:])
+        await #expect(throws: HLSProxy.Failure.notPlaylist("non-HLS response")) {
+            _ = try await proxy.start(url: URL(string: "http://hlsproxy.test/\(id)/index.m3u8")!, patience: .playback)
         }
     }
 
@@ -220,6 +238,141 @@ import Testing
         await proxy.stop()
     }
 
+    @Test func completedDiskPrefetchServesRepeatedRanges() async throws {
+        let text = "#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXTINF:10,\na.ts\n#EXTINF:10,\nb.ts\n#EXT-X-ENDLIST\n"
+        let id = HLSUpstream.add(["/index.m3u8": .body(Data(text.utf8), "application/vnd.apple.mpegurl"),
+                                  "/a.ts": .body(Self.ts, "video/mp2t"),
+                                  "/b.ts": .body(Self.ts, "video/mp2t", delay: .milliseconds(200))])
+        let proxy = HLSProxy(headers: [:])
+        let address = try await proxy.start(url: URL(string: "http://hlsproxy.test/\(id)/index.m3u8")!)
+        let playlist = try await get(address).0
+        let segments = segmentAddresses(in: playlist)
+        try #require(segments.count == 2)
+        _ = try await get(segments[0])
+        #expect(HLSUpstream.sent(id) == text.utf8.count + Self.ts.count)
+        // A queued item becomes current after the first segment.
+        await proxy.useDiskCache(PlaybackDiskCache(bytes: Self.ts.count))
+        try await eventually { await proxy.cachedSegmentCount == 1 }
+        let (part, response) = try await get(segments[1], range: "10-39")
+        #expect(response.statusCode == 206 && part == Self.ts[10..<40])
+        let (suffix, suffixResponse) = try await get(segments[1], range: "-20")
+        #expect(suffixResponse.statusCode == 206 && suffix == Self.ts.suffix(20))
+        #expect(suffixResponse.value(forHTTPHeaderField: "Content-Range") == "bytes \(Self.ts.count - 20)-\(Self.ts.count - 1)/\(Self.ts.count)")
+        let (empty, outside) = try await get(segments[1], range: "\(Self.ts.count)-")
+        #expect(outside.statusCode == 416 && empty.isEmpty)
+        #expect(outside.value(forHTTPHeaderField: "Content-Range") == "bytes */\(Self.ts.count)")
+        let whole = try await get(segments[1]).0
+        #expect(whole == Self.ts)
+        #expect(HLSUpstream.sent(id) == text.utf8.count + 2 * Self.ts.count)
+        await proxy.stop()
+    }
+
+    /// A segment whose tail is still arriving must supply its first bytes when playback catches up.
+    @Test(.timeLimit(.minutes(1))) func pendingDiskPrefetchYieldsToStreamingDemand() async throws {
+        let text = "#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXTINF:10,\na.ts\n#EXTINF:10,\nb.ts\n#EXT-X-ENDLIST\n"
+        let id = HLSUpstream.add(["/index.m3u8": .body(Data(text.utf8), "application/vnd.apple.mpegurl"),
+                                  "/a.ts": .body(Self.ts, "video/mp2t"), "/b.ts": .endless(Self.ts)])
+        let proxy = HLSProxy(headers: [:])
+        await proxy.useDiskCache(PlaybackDiskCache(bytes: 1 << 20))
+        let address = try await proxy.start(url: URL(string: "http://hlsproxy.test/\(id)/index.m3u8")!)
+        let segments = segmentAddresses(in: try await get(address).0)
+        try #require(segments.count == 2)
+        _ = try await get(segments[0])
+        try await eventually { HLSUpstream.started(id, path: "/b.ts") == 1 }
+        var request = URLRequest(url: segments[1])
+        request.timeoutInterval = 3
+        let (stream, response) = try await loopback.bytes(for: request)
+        defer { stream.task.cancel() }
+        #expect((response as? HTTPURLResponse)?.statusCode == 200)
+        var bytes = stream.makeAsyncIterator()
+        #expect(try await bytes.next() == 0x47)
+        #expect(HLSUpstream.started(id, path: "/b.ts") == 2)
+        try await eventually { HLSUpstream.stopped(id, path: "/b.ts") }
+        await proxy.stop()
+    }
+
+    @Test func sharedSegmentCancelsAmbiguousRenditionReadAhead() async throws {
+        let mime = "application/vnd.apple.mpegurl"
+        let master = Data("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000\na.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=2000000\nb.m3u8\n".utf8)
+        let a = Data("#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXTINF:10,\nshared.ts\n#EXTINF:10,\na1.ts\n#EXT-X-ENDLIST\n".utf8)
+        let b = Data("#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXTINF:10,\nshared.ts\n#EXTINF:10,\nb1.ts\n#EXTINF:10,\nb2.ts\n#EXT-X-ENDLIST\n".utf8)
+        let id = HLSUpstream.add(["/master.m3u8": .body(master, mime), "/a.m3u8": .body(a, mime), "/b.m3u8": .body(b, mime),
+                                  "/shared.ts": .body(Self.ts, "video/mp2t"), "/a1.ts": .endless(Self.ts),
+                                  "/b1.ts": .body(Self.ts, "video/mp2t"), "/b2.ts": .body(Self.ts, "video/mp2t")])
+        let proxy = HLSProxy(headers: [:])
+        await proxy.useDiskCache(PlaybackDiskCache(bytes: 1 << 20))
+        let address = try await proxy.start(url: URL(string: "http://hlsproxy.test/\(id)/master.m3u8")!)
+        let renditions = segmentAddresses(in: try await get(address).0)
+        try #require(renditions.count == 2)
+        let first = try segmentAddress(in: try await get(renditions[0]).0)
+        _ = try await get(first)
+        try await eventually { HLSUpstream.started(id, path: "/a1.ts") == 1 }
+        let second = segmentAddresses(in: try await get(renditions[1]).0)
+        try #require(second.count == 3 && second[0] == first)
+        try await eventually { HLSUpstream.stopped(id, path: "/a1.ts") }
+        _ = try await get(second[0])
+        #expect(await proxy.cachedSegmentCount == 0)
+        #expect(HLSUpstream.started(id, path: "/a1.ts") == 1 && HLSUpstream.started(id, path: "/b1.ts") == 0)
+        // A later, unique URI identifies the selected rendition and can read its following segment ahead.
+        _ = try await get(second[1])
+        try await eventually { await proxy.cachedSegmentCount == 1 }
+        #expect(try await get(second[2]).0 == Self.ts)
+        #expect(HLSUpstream.started(id, path: "/b2.ts") == 1)
+        await proxy.stop()
+    }
+
+    @Test func diskRingWrapKeepsUnreadSegmentsIntact() async throws {
+        let bodies = [10, 80, 60, 20, 50].enumerated().map { Data(repeating: UInt8(65 + $0.offset), count: $0.element) }
+        let text = "#EXTM3U\n#EXT-X-TARGETDURATION:10\n" + bodies.indices.map { "#EXTINF:10,\ns\($0).ts\n" }.joined() + "#EXT-X-ENDLIST\n"
+        var replies: [String: HLSUpstream.Reply] = ["/index.m3u8": .body(Data(text.utf8), "application/vnd.apple.mpegurl")]
+        for index in bodies.indices { replies["/s\(index).ts"] = .body(bodies[index], "video/mp2t") }
+        let id = HLSUpstream.add(replies)
+        let proxy = HLSProxy(headers: [:])
+        await proxy.useDiskCache(PlaybackDiskCache(bytes: 150))
+        let address = try await proxy.start(url: URL(string: "http://hlsproxy.test/\(id)/index.m3u8")!)
+        let segments = segmentAddresses(in: try await get(address).0)
+        try #require(segments.count == bodies.count)
+        #expect(try await get(segments[0]).0 == bodies[0])
+        try await eventually { await proxy.cachedSegmentCount == 2 }
+        #expect(try await get(segments[1]).0 == bodies[1])
+        #expect(try await get(segments[2]).0 == bodies[2])
+        // The 20-byte fourth segment crosses the ring boundary at byte 150.
+        try await eventually { await proxy.cachedSegmentCount == 3 }
+        #expect(try await get(segments[2]).0 == bodies[2])
+        #expect(try await get(segments[3]).0 == bodies[3])
+        #expect(try await get(segments[4]).0 == bodies[4])
+        #expect(HLSUpstream.started(id, path: "/s2.ts") == 1)
+        await proxy.stop()
+    }
+
+    @Test func stoppingCancelsPendingDiskReadAhead() async throws {
+        let text = "#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXTINF:10,\na.ts\n#EXTINF:10,\nb.ts\n#EXT-X-ENDLIST\n"
+        let id = HLSUpstream.add(["/index.m3u8": .body(Data(text.utf8), "application/vnd.apple.mpegurl"),
+                                  "/a.ts": .body(Self.ts, "video/mp2t"), "/b.ts": .endless(Self.ts)])
+        let proxy = HLSProxy(headers: [:])
+        await proxy.useDiskCache(PlaybackDiskCache(bytes: 1 << 20))
+        let address = try await proxy.start(url: URL(string: "http://hlsproxy.test/\(id)/index.m3u8")!)
+        _ = try await get(try segmentAddress(in: try await get(address).0))
+        try await eventually { HLSUpstream.started(id, path: "/b.ts") == 1 }
+        await proxy.stop()
+        try await eventually { HLSUpstream.stopped(id, path: "/b.ts") }
+        #expect(await proxy.cachedSegmentCount == 0)
+    }
+
+    @Test func livePlaylistNeverReadsAheadOnDisk() async throws {
+        let text = "#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXTINF:10,\na.ts\n#EXTINF:10,\nb.ts\n"
+        let id = HLSUpstream.add(["/index.m3u8": .body(Data(text.utf8), "application/vnd.apple.mpegurl"),
+                                  "/a.ts": .body(Self.ts, "video/mp2t"), "/b.ts": .body(Self.ts, "video/mp2t")])
+        let proxy = HLSProxy(headers: [:])
+        await proxy.useDiskCache(PlaybackDiskCache(bytes: 1 << 20))
+        let address = try await proxy.start(url: URL(string: "http://hlsproxy.test/\(id)/index.m3u8")!)
+        let first = try segmentAddress(in: try await get(address).0)
+        _ = try await get(first)
+        try await Task.sleep(for: .milliseconds(250))
+        #expect(HLSUpstream.sent(id) == text.utf8.count + Self.ts.count)
+        await proxy.stop()
+    }
+
     /// A segment is passed on as it comes: the picture before it dropped, its length told shortened, a byte range
     /// cut from it when the server sent the whole file.
     @Test func segmentsArePassedOn() async throws {
@@ -292,6 +445,8 @@ final class HLSUpstream: URLProtocol, @unchecked Sendable {
     nonisolated(unsafe) private static var routes: [String: [String: Reply]] = [:]
     nonisolated(unsafe) private static var counts: [String: Int] = [:]
     nonisolated(unsafe) private static var stops: Set<String> = []
+    nonisolated(unsafe) private static var startsByPath: [String: [String: Int]] = [:]
+    nonisolated(unsafe) private static var stopsByPath: [String: Set<String>] = [:]
     private static let registered: Void = { URLProtocol.registerClass(HLSUpstream.self) }()
     private let stopped = NSLock()
     nonisolated(unsafe) private var running = true
@@ -305,6 +460,8 @@ final class HLSUpstream: URLProtocol, @unchecked Sendable {
     }
     static func set(_ id: String, _ replies: [String: Reply]) { lock.withLock { routes[id] = replies } }
     static func sent(_ id: String) -> Int { lock.withLock { counts[id] ?? 0 } }
+    static func started(_ id: String, path: String) -> Int { lock.withLock { startsByPath[id]?[path] ?? 0 } }
+    static func stopped(_ id: String, path: String) -> Bool { lock.withLock { stopsByPath[id]?.contains(path) == true } }
     /// Whether a client stopped a transfer of `id` (waiting up to 30 s for URLSession to say so; it does it on its
     /// own queue, after the task was cancelled).
     static func stopped(_ id: String) async -> Bool {
@@ -323,6 +480,7 @@ final class HLSUpstream: URLProtocol, @unchecked Sendable {
         let id = parts.first.map(String.init) ?? ""
         stopped.withLock { self.id = id }
         let path = "/" + (parts.count > 1 ? String(parts[1]) : "")
+        Self.lock.withLock { Self.startsByPath[id, default: [:]][path, default: 0] += 1 }
         guard let reply = Self.lock.withLock({ Self.routes[id]?[path] }) else {
             client?.urlProtocol(self, didReceive: HTTPURLResponse(url: url, statusCode: 404, httpVersion: "HTTP/1.1", headerFields: [:])!, cacheStoragePolicy: .notAllowed)
             client?.urlProtocolDidFinishLoading(self); return
@@ -360,6 +518,11 @@ final class HLSUpstream: URLProtocol, @unchecked Sendable {
     }
     override func stopLoading() {
         let id = stopped.withLock { running = false; return self.id }
-        _ = Self.lock.withLock { Self.stops.insert(id) }
+        let parts = request.url?.path.split(separator: "/", maxSplits: 1) ?? []
+        let path = "/" + (parts.count > 1 ? String(parts[1]) : "")
+        Self.lock.withLock {
+            Self.stops.insert(id)
+            Self.stopsByPath[id, default: []].insert(path)
+        }
     }
 }

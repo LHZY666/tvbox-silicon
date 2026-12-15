@@ -532,6 +532,64 @@ struct KubaiArt<Fallback: View>: View {
     }
 }
 
+private struct PlayerEnginePicker: View {
+    @StoredSetting(PlayerEngine.key) private var engine = PlayerEngine.automatic
+
+    var body: some View {
+        #if os(tvOS)
+        TVSettingsAction(title: L10n.text("Player Engine"), value: engine.title) {
+            let engines = PlayerEngine.allCases
+            engine = engines[((engines.firstIndex(of: engine) ?? 0) + 1) % engines.count]
+        }
+        .accessibilityIdentifier("settings.playerEngine")
+        #else
+        Picker(selection: $engine) {
+            ForEach(PlayerEngine.allCases, id: \.self) { Text($0.title).tag($0) }
+        } label: {
+            FormLabel(symbol: "cpu", tint: .indigo, title: L10n.text("Player Engine"))
+        }
+        .accessibilityIdentifier("settings.playerEngine")
+        .settingsAnchor(.playbackRow("playerEngine"))
+        #endif
+    }
+}
+
+private struct PlaybackCacheSettings: View {
+    @StoredSetting(PlaybackDiskCache.key(.avPlayer)) private var avPlayer = 0
+    @StoredSetting(PlaybackDiskCache.key(.mpv)) private var mpv = 0
+
+    var body: some View {
+        SettingsGroup(title: L10n.text("Disk Read-Ahead · %@", "AVPlayer"),
+                      footer: L10n.text("Each player buffers the current on-demand video on disk up to the selected size. Live streams, disabled caching and low disk space use memory buffering. Stopping playback frees the disk space.")) {
+            #if os(tvOS)
+            size($avPlayer)
+            #else
+            size($avPlayer).settingsAnchor(.playbackRow("diskCache"))
+            #endif
+        }
+        SettingsGroup(title: L10n.text("Disk Read-Ahead · %@", "mpv")) {
+            size($mpv)
+        }
+    }
+
+    private func size(_ value: Binding<Int>) -> some View {
+        let title = L10n.text("Cache Size")
+        let sizes = PlaybackDiskCache.sizesMB
+        #if os(tvOS)
+        return TVSettingsAction(title: title, value: PlaybackDiskCache.title(value.wrappedValue)) {
+            let current = sizes.firstIndex(of: value.wrappedValue) ?? 0
+            value.wrappedValue = sizes[(current + 1) % sizes.count]
+        }
+        #else
+        return Picker(selection: value) {
+            ForEach(sizes, id: \.self) { Text(PlaybackDiskCache.title($0)).tag($0) }
+        } label: {
+            FormLabel(symbol: "internaldrive", tint: .blue, title: title)
+        }
+        #endif
+    }
+}
+
 #if !os(tvOS)
 // MARK: Settings on iPhone, iPad and Mac
 // A native grouped form, as in the Settings app and System Settings: the app as the first card,
@@ -1474,9 +1532,11 @@ struct FormSettingsView: View {
                 FormLink(symbol: "circle.dotted", tint: .indigo, title: L10n.text("Loading Animation")) { LoadingAnimationSettingsView() }
                 FormLink(symbol: "play.fill", tint: Brand.indigo, title: L10n.text("Play a URL")) { PlayURLView() }
                     .settingsAnchor(.playURL)
+                PlayerEnginePicker()
             } header: {
                 Text(L10n.text("Playback"))
             }
+            PlaybackCacheSettings()
             if VideoEnhancement.offered {
                 Section {
                     if VideoEnhancement.canUpscale {
@@ -2351,6 +2411,10 @@ private extension FormSettingsView {
             keywords: ["rating", "ratings", "score", "scores", "douban", "imdb", "tmdb", "trakt", "metacritic", "letterboxd",
                        "评分", "评分来源", "豆瓣", "評分", "評価", "평점"])
 
+        add(.playbackRow("playerEngine"), title: L10n.text("Player Engine"), section: secPlayback,
+            keywords: ["avplayer", "mpv", "播放器", "内核", "核心"])
+        add(.playbackRow("diskCache"), title: L10n.text("Disk Read-Ahead"), section: secPlayback,
+            keywords: ["avplayer", "mpv", "cache", "buffer", "缓存", "缓冲", "磁盘"])
         #if os(iOS)
         add(.playback, title: L10n.text("Playback"), section: secPlayback,
             keywords: ["playback", "player", "pip", "danmaku", "subtitle", "skip", "intro", "outro", "speed", "播放", "弹幕", "字幕", "画中画", "倍速", "跳过", "片头", "片尾"])
@@ -2686,6 +2750,8 @@ struct PlaybackSettingsView: View {
     @StoredSetting(PlaybackSpeed.fineControlKey) private var fineSpeedControl = false
     var body: some View {
         SettingsPage(title: L10n.text("Playback"), symbol: "slider.horizontal.below.rectangle", glassCards: true) {
+            SettingsGroup { PlayerEnginePicker() }
+            PlaybackCacheSettings()
             // Where people look for it first (#1488): the switch, and where each title's times are set.
             SettingsGroup(footer: SettingsNote.introOutro) {
                 Toggle(isOn: $skipsIntros) {
@@ -4253,7 +4319,9 @@ struct TVSettingsView: View {
                     .accessibilityIdentifier("settings.keepControlsVisible")
                 TVSettingsLink(title: L10n.text("Loading Animation")) { LoadingAnimationSettingsView() }
                 TVSettingsLink(title: L10n.text("Play a URL")) { TVPlayURLPage() }
+                PlayerEnginePicker()
             }
+            PlaybackCacheSettings()
             // Live TV opens on the channel watched last (#3985).
             TVSettingsSection(footer: L10n.text("With Play Last Channel on, opening Live TV plays the channel you watched last, from the same playlist.") + " " + L10n.text("With On-Air Badges on, favorited live rooms show whether they are broadcasting.")) {
                 TVSettingsToggle(title: L10n.text("Play Last Channel"), isOn: $playsLastChannel)
