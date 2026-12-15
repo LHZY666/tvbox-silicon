@@ -1047,18 +1047,18 @@ import CoreAudio
                 return
             }
             await oldAdapter?.stop()
-            guard !Task.isCancelled else { return }
+            guard let self, self.generation == active, !Task.isCancelled else { return }
             let upstream = slowRendition ?? url
             let adapter = HLSProxy(headers: channel.headers.merging(CloudStreams.playlistHeaders(for: upstream) ?? [:]) { $1 })
             let address: URL
             do { address = try await adapter.start(url: upstream, patience: slowRendition == nil ? .retry : .retryRenditions) }
             catch {
-                guard let self, self.generation == active, !Task.isCancelled else { return }
+                guard self.generation == active, !Task.isCancelled else { return }
                 Diagnostics.shared.record(.warning, "player", "retry rung=hls-proxy gave up host=\(url.host() ?? "-") \(error.localizedDescription)")
                 giveUp(error.localizedDescription)
                 return
             }
-            guard let self, self.generation == active, !Task.isCancelled else { await adapter.stop(); return }
+            guard self.generation == active, !Task.isCancelled else { await adapter.stop(); return }
             self.proxy = adapter; self.proxyOrigin = upstream
             self.renewLive(adapter, channel: channel, generation: active)
             if self.automatic == url { self.automatic = address }
@@ -2576,7 +2576,8 @@ import CoreAudio
               let attached, attached.generation == generation, let currentItem = item, player.currentItem === currentItem else { return }
         let (channel, url, active) = attached
         // Only the optional filter for a directly reachable on-demand HLS URL; other adapters have their own lifecycle.
-        guard AdSkip.enabled, !isLive, proxy == nil, ["http", "https"].contains(url.scheme),
+        let needsProxy = AdSkip.enabled || PlaybackDiskCache(for: .avPlayer).enabled || (MPVPlayback.enabled && MPVPlayback.forced && !mpvFailed)
+        guard needsProxy, !isLive, proxy == nil, ["http", "https"].contains(url.scheme),
               url.pathExtension.lowercased() == "m3u8", channel.url.scheme != DownloadLibrary.scheme,
               CastRelay.airPlayReach(url) == .direct else { restoreAfterAirPlay = false; return }
         restoreAfterAirPlay = false
@@ -2585,7 +2586,7 @@ import CoreAudio
         airPlayRestore = Task { [weak self] in
             let adapter = HLSProxy(headers: channel.headers.merging(CloudStreams.playlistHeaders(for: url) ?? [:]) { $1 })
             let address: URL
-            do { address = try await adapter.start(url: url, patience: .adFiltering) }
+            do { address = try await adapter.start(url: url, patience: .playback) }
             catch {
                 await adapter.stop()
                 guard let self, self.airPlayRestoreID == id else { return }
@@ -2594,7 +2595,7 @@ import CoreAudio
             }
             guard let self, !Task.isCancelled, self.airPlayRestoreID == id, self.generation == active,
                   self.item === currentItem, self.player.currentItem === currentItem, self.attached?.url == url,
-                  !Self.airPlayRoute, !self.player.isExternalPlaybackActive, AdSkip.enabled, self.proxy == nil else {
+                  !Self.airPlayRoute, !self.player.isExternalPlaybackActive, self.proxy == nil else {
                 if let self, self.airPlayRestoreID == id { self.airPlayRestore = nil; self.airPlayRestoreID = nil }
                 await adapter.stop(); return
             }
@@ -3284,6 +3285,18 @@ import CoreAudio
                 guard let self, self.generation == activeGeneration, self.item === item else { return }
                 if self.timelineObservation != nil { self.updateTimeline(item, replay: replay) }
                 if status == .readyToPlay {
+                    if !self.isLive {
+                        let policy = PlaybackDiskCache(for: .avPlayer)
+                        Task { [weak self] in
+                            guard let self, self.generation == activeGeneration, self.item === item,
+                                  self.player.currentItem === item else { return }
+                            if let proxy = self.proxy, proxy.serves(url) {
+                                await proxy.useDiskCache(policy)
+                            } else {
+                                await CloudStreams.useDiskCache(policy, for: url)
+                            }
+                        }
+                    }
                     if self.replayReopenPaused {
                         self.replayReopenPaused = false
                         _ = self.recoveryPause.consumeStayPaused()
@@ -4145,11 +4158,22 @@ extension PlaybackSession {
             prepared.url = master
             return prepared
         }
+        let prefersMPV = !liveChannel && !mpvFailed && MPVPlayback.enabled && MPVPlayback.forced
+        let diskCache = !liveChannel && PlaybackDiskCache(for: .avPlayer).enabled
         #if os(macOS)
+        let localPlayback = true
         let patience: HLSProxy.Patience? = .opening
         #else
-        let patience: HLSProxy.Patience? = !liveChannel ? (AdSkip.enabled && !Self.airPlayRoute && CastRelay.airPlayReach(address) == .direct ? .adFiltering : channel.replay != nil ? .probe : nil) : nil
+        let localPlayback = !Self.airPlayRoute && CastRelay.airPlayReach(address) == .direct
+        let patience: HLSProxy.Patience? = !liveChannel ? (localPlayback && (diskCache || prefersMPV) ? .playback : AdSkip.enabled && localPlayback ? .adFiltering : channel.replay != nil ? .probe : nil) : nil
         #endif
+        if diskCache || prefersMPV, localPlayback, !prepared.pluginProxy, channel.url.scheme != DownloadLibrary.scheme,
+           ["http", "https"].contains(address.scheme), ["mp4", "m4v", "mov"].contains(address.pathExtension.lowercased()),
+           let cached = await CloudStreams.seekableMP4(address, headers: channel.headers,
+                                                       renewal: renewal(for: channel, length: nil, name: address.lastPathComponent)) {
+            prepared.url = cached
+            return prepared
+        }
         if let patience, prepared.url == address, address.pathExtension.lowercased() == "m3u8",
            ["http", "https"].contains(address.scheme), channel.url.scheme != DownloadLibrary.scheme {
             let adapter = HLSProxy(headers: channel.headers.merging(CloudStreams.playlistHeaders(for: address) ?? [:]) { $1 })
@@ -4161,11 +4185,11 @@ extension PlaybackSession {
                     await adapter.stop()
                 } else {
                     prepared.url = proxied; prepared.adapter = adapter; prepared.adapterOrigin = address
-                    prepared.canRetryDirectHLS = patience == .adFiltering
+                    prepared.canRetryDirectHLS = patience == .adFiltering || patience == .playback
                 }
                 #else
                 prepared.url = proxied; prepared.adapter = adapter; prepared.adapterOrigin = address
-                prepared.canRetryDirectHLS = patience == .adFiltering
+                prepared.canRetryDirectHLS = patience == .adFiltering || patience == .playback
                 #endif
             }
             catch let failure as HLSProxy.Failure {
@@ -4305,6 +4329,7 @@ extension PlaybackSession {
 
     /// The local HLS adapter, or repackager, of a stream that won't play after all.
     fileprivate static func stopAdapter(_ prepared: Prepared) {
+        CloudStreams.stop(prepared.url)
         Remux.stop(prepared.url)
         if let adapter = prepared.adapter { Task { await adapter.stop() } }
     }
@@ -4316,8 +4341,8 @@ extension PlaybackSession {
     /// episode, a plugin-proxied stream or an original that won't play, a failure), the episode ends and
     /// switches as before.
     fileprivate func queueUpcomingIfDue(_ item: AVPlayerItem) {
-        if upcoming != nil, looping || !playsOn() { return discardUpcoming() }
-        guard !upcomingAttempted, !looping, !isLive, playsOn(), let upcomingEpisode, item.status == .readyToPlay,
+        if upcoming != nil, looping || !playsOn() || MPVPlayback.forced { return discardUpcoming() }
+        guard !upcomingAttempted, !looping, !isLive, !MPVPlayback.forced, playsOn(), let upcomingEpisode, item.status == .readyToPlay,
               pendingResume == nil, !restoringPosition else { return }
         let length = item.duration.seconds, time = item.currentTime().seconds
         guard length.isFinite, length > 0, time.isFinite else { return }
@@ -4334,7 +4359,8 @@ extension PlaybackSession {
                 return
             }
             guard self.generation == activeGeneration, !Task.isCancelled, !self.looping, self.playsOn(),
-                  !prepared.matroska, !prepared.pluginProxy, self.player.currentItem === item else {
+                  !prepared.matroska, !prepared.pluginProxy, !MPVPlayback.forced,
+                  !(MPVPlayback.enabled && Remux.convertsHDRPicture(prepared.url)), self.player.currentItem === item else {
                 return Self.release(next, prepared)
             }
             let queued = self.makeItem(next, url: prepared.url)
@@ -4397,7 +4423,6 @@ extension PlaybackSession {
     /// Stops the streams a prepared episode opened.
     fileprivate static func release(_ channel: Channel, _ prepared: Prepared) {
         CENCStreams.stop(channel.url)
-        CloudStreams.stop(prepared.url)
         stopAdapter(prepared)
     }
 
@@ -5096,10 +5121,21 @@ extension PlaybackSession {
     }
 
     fileprivate func startMPVIfConverting(_ channel: Channel, url: URL, generation active: UUID) -> Bool {
-        guard MPVPlayback.enabled, let engine = PlayerEngine.effective.engine(after: failedEngines),
-              Remux.isRemuxed(url), !Remux.isSegmented(url) else { return false }
+        guard MPVPlayback.enabled, let preferred = PlayerEngine.effective.engine(after: failedEngines) else { return false }
         let converts = Remux.convertsHDRPicture(url)
-        guard MPVPlayback.forced || converts, let source = Remux.handOff(url) else { return false }
+        let forced = MPVPlayback.forced
+        let source: RemuxSource?
+        if (forced || converts), Remux.isRemuxed(url), !Remux.isSegmented(url) {
+            source = Remux.handOff(url)
+        } else if forced, !isLive {
+            source = url.isFileURL ? try? Remux.fileSource(url) : CloudStreams.playerSource(for: url)
+        } else {
+            source = nil
+        }
+        let adapter = forced && !isLive && proxy?.serves(url) == true ? proxy : nil
+        let localHLS = forced && !isLive && LocalMediaServer.shared.serves(url)
+        guard source != nil || adapter != nil || localHLS else { return false }
+        let engine = preferred == .aether && (!Remux.isRemuxed(url) || Remux.isSegmented(url)) ? .mpv : preferred
         mpvByChoice = !converts
         stopMPV()
         // Player Engine set to AetherEngine: every file the repackager opens plays there (mpv once it failed); otherwise mpv.
@@ -5109,15 +5145,28 @@ extension PlaybackSession {
         player.replaceCurrentItem(with: nil); item = nil
         Diagnostics.shared.record(.info, "player", "engine=\(playback.engine.rawValue) \(converts ? "hdr-to-sdr" : "chosen") resume=\(Int(start ?? 0))s")
         do {
-            try playback.start(source, name: channel.url.lastPathComponent, start: start, speed: chosenSpeed,
-                               volume: player.volume, muted: player.isMuted)
+            if let source {
+                try playback.start(source, name: channel.url.lastPathComponent, start: start, speed: chosenSpeed,
+                                   volume: player.volume, muted: player.isMuted)
+            } else {
+                try playback.start(url, start: start, speed: chosenSpeed, volume: player.volume, muted: player.isMuted)
+            }
         } catch {
+            playback.stop()
             Diagnostics.shared.failure(playback.engine.rawValue, "start", error)
             fallBackFromMPV(channel, reason: (error as? LocalizedError)?.errorDescription ?? "\(error)", generation: active,
                             engine: playback.engine)
             return true
         }
         mpv = playback
+        if !isLive {
+            let policy = PlaybackDiskCache(for: .mpv)
+            Task {
+                guard self.generation == active, self.mpv === playback else { return }
+                if let source { await source.useDiskCache(policy) }
+                else { await adapter?.useDiskCache(policy) }
+            }
+        }
         paused = false; buffering = true
         playback.onTracks = { [weak self, weak playback] in
             guard let self, let playback, self.mpv === playback, self.generation == active else { return }
@@ -5144,7 +5193,7 @@ extension PlaybackSession {
         standInForMPV(playback, generation: active)
         #endif
         playback.onFirstFrame = { [weak self] in
-            guard let self, self.generation == active else { return }
+            guard let self, self.generation == active, self.mpv === playback else { return }
             self.loading = false; self.buffering = false
             guard !self.showsPicture else { return }
             self.showsPicture = true
@@ -5168,17 +5217,17 @@ extension PlaybackSession {
         }
         #endif
         playback.onEnd = { [weak self] in
-            guard let self, self.generation == active else { return }
+            guard let self, self.generation == active, self.mpv === playback else { return }
             self.saveHistory(completed: true)
             if SleepTimer.shared.endsWithItem { _ = SleepTimer.shared.itemEnded(); return }
             if self.sleepFadeRevision != nil { return }
             if self.looping { playback.seek(to: 0); playback.play() } else { self.onPlaybackEnded?() }
         }
         playback.onFailure = { [weak self] message in
-            guard let self, self.generation == active else { return }
-            // Before the first frame it plays in the next engine instead (`fallBackFromMPV`); after it, the stream itself broke.
+            guard let self, self.generation == active, self.mpv === playback else { return }
+            // Before the first frame it plays in the next engine instead; after it, the stream itself broke.
             if playback.started { self.error = message; self.loading = false }
-            else { self.fallBackFromMPV(channel, reason: message, generation: active) }
+            else { self.fallBackFromMPV(channel, reason: message, generation: active, engine: playback.engine) }
         }
         // The views change the sound on `player` (sliders, the Mac wheel, the Sleep Timer's fade): mpv follows it.
         mpvSoundObservations = [
@@ -5283,12 +5332,20 @@ extension PlaybackSession {
         PlayerEngine.current = engine
         guard let channel = playing, !isLive, changesEngine(to: engine) else { return }
         let resume = currentSeconds
+        preparation?.cancel()
+        generation = UUID()
         let active = generation
-        Diagnostics.shared.record(.info, "player", "engine switched to=\(engine.rawValue) at=\(Int(resume))s")
+        Diagnostics.shared.record(.info, "player", "engine switched to=\(engine.rawValue) at=\(resume.isFinite ? Int(resume) : 0)s")
+        discardUpcoming()
+        upcomingAttempted = false
         stopMPV()
         failedEngines = []
         detachItem()
+        observation = nil
+        player.replaceCurrentItem(with: nil); item = nil
         if let automatic { CloudStreams.stop(automatic); Remux.stop(automatic) }
+        if let proxy { Task { await proxy.stop() } }
+        proxy = nil; proxyOrigin = nil; canRetryDirectHLS = false
         if resume.isFinite, resume > 1 { pendingResume = resume }
         showsPicture = false; loading = true
         sampler?.cancel(); sampler = nil
@@ -5307,8 +5364,7 @@ extension PlaybackSession {
         }
     }
 
-    /// Whether `engine` would play the episode in the other engine: a file mpv can't take (HLS, MP4 AVPlayer opens
-    /// itself) stays with AVPlayer, and Automatic keeps whichever already plays it for its own reason.
+    /// Whether the selected engine can take this source. Automatic keeps mpv when HDR conversion requires it.
     private func changesEngine(to engine: PlayerEngine) -> Bool {
         if let mpv {
             switch engine {
@@ -5318,7 +5374,7 @@ extension PlaybackSession {
             case .mpv, .aether: return mpv.engine != engine
             }
         }
-        guard let url = automatic, Remux.isRemuxed(url), !Remux.isSegmented(url) else { return false }
+        guard let url = automatic else { return false }
         switch engine {
         case .avPlayer: return false
         case .mpv: return true
@@ -5347,7 +5403,8 @@ extension PlaybackSession {
                 guard self.generation == active, !Task.isCancelled else { return }
                 self.error = error.localizedDescription; self.loading = false; return
             }
-            guard self.generation == active, !Task.isCancelled, !prepared.matroska else { return Self.stopAdapter(prepared) }
+            guard self.generation == active, !Task.isCancelled else { return Self.stopAdapter(prepared) }
+            if prepared.matroska { Self.stopAdapter(prepared); self.handleUnplayableMatroska(); return }
             self.adoptHLSAdapter(prepared, channel: channel, generation: active)
             self.configure(channel, url: prepared.url, generation: active)
             self.automatic = prepared.url
