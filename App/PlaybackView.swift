@@ -2573,7 +2573,7 @@ import CoreAudio
         }
         let format = url.pathExtension.lowercased()
         let needsLocal = (format == "m3u8" && AdSkip.enabled) || PlaybackDiskCache(for: .avPlayer).enabled
-            || (MPVPlayback.enabled && MPVPlayback.forced && !mpvFailed)
+            || (MPVPlayback.enabled && MPVPlayback.mpvForced && !mpvFailed)
         guard needsLocal, !isLive, proxy == nil, ["http", "https"].contains(url.scheme),
               ["m3u8", "mp4", "m4v", "mov"].contains(format), channel.url.scheme != DownloadLibrary.scheme,
               CastRelay.airPlayReach(url) == .direct else { restoreAfterAirPlay = false; return }
@@ -4171,7 +4171,7 @@ extension PlaybackSession {
             prepared.url = master
             return prepared
         }
-        let prefersMPV = !liveChannel && !mpvFailed && MPVPlayback.enabled && MPVPlayback.forced
+        let prefersMPV = !liveChannel && !mpvFailed && MPVPlayback.enabled && MPVPlayback.mpvForced
         let diskCache = !liveChannel && PlaybackDiskCache(for: .avPlayer).enabled
         #if os(macOS)
         let localPlayback = true
@@ -5150,13 +5150,13 @@ extension PlaybackSession {
         let source: RemuxSource?
         if (forced || converts), Remux.isRemuxed(url), !Remux.isSegmented(url) {
             source = Remux.handOff(url)
-        } else if forced, !isLive {
+        } else if MPVPlayback.mpvForced, !isLive {
             source = url.isFileURL ? try? Remux.fileSource(url) : CloudStreams.playerSource(for: url)
         } else {
             source = nil
         }
-        let adapter = forced && !isLive && proxy?.serves(url) == true ? proxy : nil
-        let localHLS = forced && !isLive && LocalMediaServer.shared.serves(url)
+        let adapter = MPVPlayback.mpvForced && !isLive && proxy?.serves(url) == true ? proxy : nil
+        let localHLS = MPVPlayback.mpvForced && !isLive && LocalMediaServer.shared.serves(url)
         guard source != nil || adapter != nil || localHLS else { return false }
         mpvByChoice = !converts
         stopMPV()
@@ -5179,7 +5179,7 @@ extension PlaybackSession {
             fallBackFromMPV(channel, url: url, resume: start, reason: "\(error)", generation: active, engine: playback.engine)
             return true
         }
-        if !isLive {
+        if !isLive, playback.engine == .mpv {
             let policy = PlaybackDiskCache(for: .mpv)
             Task {
                 guard self.generation == active, self.mpv === playback else { return }

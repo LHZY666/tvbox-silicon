@@ -538,13 +538,13 @@ private struct PlayerEnginePicker: View {
     var body: some View {
         #if os(tvOS)
         TVSettingsAction(title: L10n.text("Player Engine"), value: engine.title) {
-            let engines = PlayerEngine.allCases
+            let engines = PlayerEngine.offered
             engine = engines[((engines.firstIndex(of: engine) ?? 0) + 1) % engines.count]
         }
         .accessibilityIdentifier("settings.playerEngine")
         #else
         Picker(selection: $engine) {
-            ForEach(PlayerEngine.allCases, id: \.self) { Text($0.title).tag($0) }
+            ForEach(PlayerEngine.offered, id: \.self) { Text($0.title).tag($0) }
         } label: {
             FormLabel(symbol: "cpu", tint: .indigo, title: L10n.text("Player Engine"))
         }

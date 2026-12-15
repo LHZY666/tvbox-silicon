@@ -104,11 +104,20 @@ final class MPVPlayback {
         return [.mpv, .aether].contains(PlayerEngine.effective)
     }
 
+    /// mpv also accepts ordinary files and local HLS adapters when explicitly selected.
+    static var mpvForced: Bool { forced && PlayerEngine.effective != .aether }
+
     /// Starts playing `source` (closed by the player when it stops) from `start` seconds.
     func start(_ source: RemuxSource, name: String, start: Double?, speed: Float, volume: Float, muted: Bool) throws {
         do {
-            try start(start: start, speed: speed, volume: volume, muted: muted) { player in
-                player.load(source, name: name, start: start)
+            if engine == .aether {
+                layer.videoGravity = .resizeAspect
+                layer.backgroundColor = CGColor(gray: 0, alpha: 1)
+                try startAether(source, name: name, start: start, speed: speed, volume: volume, muted: muted)
+            } else {
+                try start(start: start, speed: speed, volume: volume, muted: muted) { player in
+                    player.load(source, name: name, start: start)
+                }
             }
         } catch {
             let previous = shutdown
@@ -122,6 +131,7 @@ final class MPVPlayback {
 
     /// Starts a local, app-proxied HLS stream from `start` seconds.
     func start(_ url: URL, start: Double?, speed: Float, volume: Float, muted: Bool) throws {
+        guard engine == .mpv else { throw CocoaError(.featureUnsupported) }
         try start(start: start, speed: speed, volume: volume, muted: muted) { player in
             player.load(url, start: start)
         }
@@ -131,7 +141,6 @@ final class MPVPlayback {
                        load: (MPVPlayer) -> Void) throws {
         layer.videoGravity = .resizeAspect
         layer.backgroundColor = CGColor(gray: 0, alpha: 1)
-        if engine == .aether { return try startAether(source, name: name, start: start, speed: speed, volume: volume, muted: muted) }
         let player = MPVPlayer(layer: layer)
         player.onEvent = { [weak self] event in Task { @MainActor in self?.handle(event) } }
         self.player = player
@@ -177,7 +186,15 @@ final class MPVPlayback {
             Diagnostics.shared.record(.info, "aether", "stop at=\(Int(position))s")
             aether.stop()
             self.aether = nil
-            aetherSource?.close(); aetherSource = nil
+        }
+        if let source = aetherSource {
+            aetherSource = nil
+            source.close()
+            let previous = shutdown
+            shutdown = Task {
+                await previous?.value
+                await source.closeAndWait()
+            }
         }
         if let player {
             Diagnostics.shared.record(.info, "mpv", "stop at=\(Int(position))s dropped=\(started ? player.int("frame-drop-count") ?? -1 : -1)")
@@ -330,7 +347,6 @@ final class MPVPlayback {
     /// through `handleAether`; nothing waits on the main thread.
     private func startAether(_ source: RemuxSource, name: String, start: Double?, speed: Float, volume: Float, muted: Bool) throws {
         guard let bridge = AetherEngineLoader.make() else {
-            Task { await source.close() }
             throw AetherUnavailable()
         }
         let bytes = AetherRemuxSource(source)
