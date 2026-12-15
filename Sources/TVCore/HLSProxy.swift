@@ -15,7 +15,8 @@ import Network
 ///   the names AVPlayer already knows (`renewsLive(with:)`), so the item plays on instead of opening again.
 ///
 /// Memory stays bounded: a playlist is read to at most 16 MB and given up on as soon as its first bytes are a stream
-/// (an `.m3u8` address that sends endless MPEG-TS), and segments are passed through as they come, not held whole.
+/// (an `.m3u8` address that sends endless MPEG-TS). Demand reads pass segments through as they come; optional disk
+/// read-ahead fetches at most one segment of up to 64 MB at a time.
 public actor HLSProxy {
     /// Upstream transfer counters for the player's loading card, and the last upstream failure: AVPlayer only hears
     /// the status the proxy answers, so speed and the real reason must come from here.
@@ -67,6 +68,9 @@ public actor HLSProxy {
         /// iOS and tvOS use the proxy for ad filtering when the address actually serves HLS. A failed first request
         /// returns to the native path within AVPlayer's usual opening window.
         case adFiltering
+        /// Optional local playback for disk read-ahead or mpv. Each first playlist gets up to 18 s, without
+        /// fetching unselected renditions. A non-HLS response goes back to the original playback path.
+        case playback
         /// A retry after AVPlayer already gave up on the stream (it waited up to 20 s): up to 30 s in all, a second
         /// request after 8 s, and any failure of the first playlist is thrown, so the player reports the first
         /// failure and moves on to the next line.
@@ -79,7 +83,7 @@ public actor HLSProxy {
             switch self {
             case .opening, .retryRenditions: .seconds(45)
             case .adFiltering: .seconds(3)
-            case .probe: .seconds(18)
+            case .probe, .playback: .seconds(18)
             case .retry: .seconds(30)
             }
         }
@@ -87,11 +91,12 @@ public actor HLSProxy {
             switch self {
             case .opening, .retryRenditions: .seconds(10)
             case .adFiltering: .seconds(1)
-            case .probe: .seconds(6)
+            case .probe, .playback: .seconds(6)
             case .retry: .seconds(8)
             }
         }
         var prefetchesRenditions: Bool { self == .retry || self == .retryRenditions }
+        var independentRenditionBudget: Bool { self == .adFiltering || self == .playback }
     }
 
     public nonisolated let stats = Stats()
@@ -133,6 +138,31 @@ public actor HLSProxy {
     /// for hours: past `retiredLimit` of these, the oldest are forgotten. AVPlayer never asks again for a segment its
     /// live playlist stopped listing that long ago; a VOD playlist's names are kept for as long as the stream plays.
     private var retired: [String] = []
+    // Only ordinary media URIs in the selected, finite video rendition are eligible for read-ahead.
+    private var variants: Set<String> = []
+    private var sequences: [String: [String]] = [:]
+    /// A segment shared by renditions cannot tell us which rendition the player selected. Include live and
+    /// audio lists in this ownership check too, even though only finite video lists can be read ahead.
+    private var playlistMedia: [String: Set<String>] = [:]
+    private var ambiguousSegments: Set<String> = []
+    private typealias Position = (playlist: String, index: Int)
+    private var positions: [String: Position] = [:]
+    private var playhead: Position?
+    private var diskCapacity = 0
+    private var disk: PlaybackDiskFile?
+    private struct DiskSegment {
+        let offset: Int
+        let count: Int
+        let mime: String?
+        let url: URL
+    }
+    private var segments: [String: DiskSegment] = [:]
+    private var diskUsed = 0
+    private var diskCursor = 0
+    private var oldestIndex = 0
+    private var nextIndex = 0
+    private var fetching: (key: String, task: Task<Void, Never>)?
+    private var pausedPrefetchAt: Int?
     static let retiredLimit = 512
     static let playlistLimit = 16 << 20
     /// How far to look for MPEG-TS when a segment starts with an image.
@@ -141,6 +171,14 @@ public actor HLSProxy {
     private var qaDropped = false
     #endif
     public init(headers: [String: String]) { self.headers = headers }
+
+    /// A queued item may already have requested segments when it becomes the current item.
+    public func useDiskCache(_ policy: PlaybackDiskCache) {
+        guard diskCapacity != policy.capacity else { return }
+        resetDisk()
+        diskCapacity = policy.capacity
+        if let playhead { prefetch(after: playhead.index) }
+    }
 
     /// Where a fresh address of the stream comes from when the server refuses a reload of a live playlist AVPlayer is
     /// reading (401, 403, 404, 410, or a short answer that isn't a playlist): the room's platform or the episode's
@@ -164,7 +202,7 @@ public actor HLSProxy {
         do {
             let first = try await firstPlaylist(url, until: deadline, hedge: patience.hedge)
             guard (200..<300).contains(first.status) || patience == .opening else { throw Failure.status(first.status) }
-            if patience == .adFiltering, !Self.startsPlaylist(first.data), HLSSanitizer.text(first.data) == nil {
+            if patience.independentRenditionBudget, !Self.startsPlaylist(first.data), HLSSanitizer.text(first.data) == nil {
                 throw Failure.notPlaylist("non-HLS response")
             }
             if patience.prefetchesRenditions { await prefetchVariants(of: first, until: deadline) }
@@ -236,12 +274,145 @@ public actor HLSProxy {
         }
     }
     public func stop() {
+        resetDisk()
+        playhead = nil
+        sequences.removeAll(); variants.removeAll(); positions.removeAll()
+        playlistMedia.removeAll(); ambiguousSegments.removeAll()
+        diskCapacity = 0
         listener?.cancel(); listener = nil; routes.removeAll(); keys.removeAll(); prefetched.removeAll()
         opening = nil; requestedPlaylists.removeAll()
         openingRequests.values.forEach { $0.cancel() }; openingRequests.removeAll()
         windows.removeAll(); renewedKeys.removeAll(); renewing?.cancel(); renewing = nil; renew = nil
         listed.removeAll(); retired.removeAll()
         startup?.resume(throwing: CancellationError()); startup = nil
+    }
+
+    private func resetDisk() {
+        fetching?.task.cancel()
+        fetching = nil
+        disk = nil
+        segments.removeAll()
+        diskUsed = 0
+        diskCursor = 0
+        oldestIndex = 0
+        nextIndex = 0
+        pausedPrefetchAt = nil
+    }
+
+    private func notePlaylist(_ key: String, text: String, media: [String], master: Bool) {
+        if master { variants.formUnion(media); return }
+        let eligible = (key == root || variants.contains(key))
+            && text.components(separatedBy: .newlines).contains { $0.trimmingCharacters(in: .whitespaces) == "#EXT-X-ENDLIST" }
+            && !text.contains("#EXT-X-BYTERANGE") && !text.contains("#EXT-X-I-FRAMES-ONLY")
+        let sequence = eligible && Set(media).count == media.count ? media : nil
+        let names = Set(media)
+        guard sequences[key] != sequence || playlistMedia[key] != names else { return }
+        playlistMedia[key] = names
+        sequences[key] = sequence
+        var seen: Set<String> = []
+        ambiguousSegments.removeAll()
+        for names in playlistMedia.values {
+            ambiguousSegments.formUnion(seen.intersection(names))
+            seen.formUnion(names)
+        }
+        positions.removeAll()
+        for (playlist, sequence) in sequences {
+            for (index, segment) in sequence.enumerated() where !ambiguousSegments.contains(segment) {
+                positions[segment] = (playlist, index)
+            }
+        }
+        if let playhead, playhead.playlist == key || sequences[playhead.playlist]?.contains(where: ambiguousSegments.contains) == true {
+            resetDisk(); self.playhead = nil
+        }
+    }
+
+    private func diskReply(for key: String) -> Upstream? {
+        if ambiguousSegments.contains(key) { resetDisk(); playhead = nil; return nil }
+        guard let (playlist, index) = positions[key] else { return nil }
+        if let playhead, playhead.playlist != playlist || index < playhead.index || index > nextIndex {
+            resetDisk()
+        }
+        playhead = (playlist, index)
+        guard diskCapacity > 0 else { return nil }
+        if let fetching, fetching.key == key {
+            // Playback caught up before the whole segment arrived. Its first bytes must still flow immediately,
+            // so relinquish this one speculative request and let `relay` stream it.
+            fetching.task.cancel()
+            self.fetching = nil
+        }
+        defer { prefetch(after: index) }
+        guard let disk, let segment = segments[key] else { return nil }
+        do {
+            let data = try disk.read(at: segment.offset, count: segment.count)
+            return Upstream(status: 200, data: data, mime: segment.mime, url: segment.url)
+        } catch {
+            resetDisk()
+            diskCapacity = 0
+            return nil
+        }
+    }
+
+    /// Remove whole cached segments when the ring's next write overlaps their slots.
+    private func evictSegments(overlapping offset: Int, count: Int) {
+        let end = offset + count
+        let writeRanges = end <= diskCapacity ? [offset..<end] : [offset..<diskCapacity, 0..<(end - diskCapacity)]
+        for (key, segment) in segments {
+            let segmentEnd = segment.offset + segment.count
+            let segmentRanges = segmentEnd <= diskCapacity ? [segment.offset..<segmentEnd] : [segment.offset..<diskCapacity, 0..<(segmentEnd - diskCapacity)]
+            if writeRanges.contains(where: { write in segmentRanges.contains(where: { $0.overlaps(write) }) }) {
+                segments[key] = nil
+                diskUsed -= segment.count
+            }
+        }
+    }
+
+    /// Free space only by retiring consumed segments. A failed speculative request waits for playback to advance.
+    private func prefetch(after index: Int) {
+        guard diskCapacity > 0, fetching == nil, pausedPrefetchAt != index,
+              let playhead, let sequence = sequences[playhead.playlist] else { return }
+        if nextIndex == 0 { oldestIndex = index }
+        nextIndex = max(index + 1, nextIndex)
+        while oldestIndex < index {
+            if let old = segments.removeValue(forKey: sequence[oldestIndex]) { diskUsed -= old.count }
+            oldestIndex += 1
+        }
+        guard nextIndex < sequence.count, diskUsed < diskCapacity else { return }
+        let key = sequence[nextIndex]
+        guard positions[key]?.playlist == playhead.playlist, let url = routes[key] else { return }
+        if disk == nil { disk = PlaybackDiskFile(capacity: diskCapacity) }
+        guard disk != nil else { diskCapacity = 0; return }
+        var request = URLRequest(url: HostRedirects.shared.rewrite(url), timeoutInterval: 20)
+        headers.forEach { request.setValue($1, forHTTPHeaderField: $0) }
+        let limit = min(64 << 20, diskCapacity - diskUsed)
+        let startedAfter = index
+        let index = nextIndex
+        let playlist = playhead.playlist
+        fetching = (key, Task<Void, Never> { [request] in
+            let result = try? await BoundedHTTPData.load(request, session: .shared, maximumBytes: limit) { response in
+                guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
+            }
+            guard !Task.isCancelled else { return }
+            fetching = nil
+            guard let disk, let current = self.playhead else { return }
+            guard let (data, response) = result, !data.isEmpty else {
+                pausedPrefetchAt = startedAfter
+                if current.index != startedAfter { prefetch(after: current.index) }
+                return
+            }
+            stats.received(data.count, from: url.host())
+            guard current.playlist == playlist, current.index <= index, nextIndex == index else { return }
+            evictSegments(overlapping: diskCursor, count: data.count)
+            do { try disk.write(data, at: diskCursor) } catch {
+                resetDisk()
+                diskCapacity = 0
+                return
+            }
+            segments[key] = DiskSegment(offset: diskCursor, count: data.count, mime: response.mimeType, url: response.url ?? url)
+            diskCursor = (diskCursor + data.count) % diskCapacity
+            diskUsed += data.count
+            nextIndex += 1
+            prefetch(after: current.index)
+        })
     }
 
     #if DEBUG
@@ -461,7 +632,14 @@ public actor HLSProxy {
         let head = fields[0] == "HEAD"
         let range = text.components(separatedBy: "\r\n").first { $0.lowercased().hasPrefix("range: bytes=") }
             .map { String($0.drop { $0 != "=" }.dropFirst()) }
-        guard key.hasSuffix(".m3u8") else { await relay(connection, url: url, range: range, head: head); return }
+        guard key.hasSuffix(".m3u8") else {
+            if !head, let cached = diskReply(for: key) {
+                respond(connection, reply: cached, url: cached.url, range: range, head: false)
+                return
+            }
+            await relay(connection, url: url, range: range, head: head)
+            return
+        }
         if let early = prefetched[key], Date().timeIntervalSince(early.at) < 20 {
             if !head { prefetched[key] = nil }
             requestedPlaylists.insert(key)
@@ -494,8 +672,8 @@ public actor HLSProxy {
             if let opening {
                 // On mobile AVPlayer's own wait starts after the root was fetched. A slow root must not take
                 // time away from the rendition AVPlayer chooses next.
-                let deadline = opening.patience == .adFiltering ? ContinuousClock.now + opening.patience.budget : opening.deadline
-                if opening.patience == .adFiltering || deadline - .now > .seconds(2) {
+                let deadline = opening.patience.independentRenditionBudget ? ContinuousClock.now + opening.patience.budget : opening.deadline
+                if opening.patience.independentRenditionBudget || deadline - .now > .seconds(2) {
                     reply = try await firstPlaylist(url, until: deadline, hedge: opening.patience.hedge)
                 } else {
                     reply = try await fetchPlaylist(url)
@@ -634,6 +812,7 @@ public actor HLSProxy {
             if let key, renew != nil { noteWindow(key, playlistText, origin: reply.url) }
             let rewritten = rewrite(playlistText, origin: reply.url)
             data = Data(rewritten.text.utf8)
+            if let key { notePlaylist(key, text: playlistText, media: rewritten.media, master: rewritten.master) }
             if let key { note(rewritten.names, listedBy: key, live: !rewritten.master && !playlistText.contains("#EXT-X-ENDLIST")) }
         } else {
             let cleaned = MediaPayload.transportStream(data)
@@ -642,9 +821,15 @@ public actor HLSProxy {
         }
         var extra = ""
         var code = 200
-        if let range, let low = Int(range.components(separatedBy: "-")[0]), low >= 0, low < data.count {
-            let high = min(Int(range.components(separatedBy: "-").last ?? "") ?? (data.count - 1), data.count - 1)
-            if high >= low { extra = "Content-Range: bytes \(low)-\(high)/\(data.count)\r\n"; data = Data(data[low...high]); code = 206 }
+        if let range {
+            guard let (span, status) = LocalMediaServer.span("range: bytes=" + range, size: Int64(data.count)) else {
+                send(connection, code: 416, data: Data(), extra: "Content-Range: bytes */\(data.count)\r\n", head: head); return
+            }
+            if status == 206 {
+                extra = "Content-Range: bytes \(span.lowerBound)-\(span.upperBound)/\(data.count)\r\n"
+                data = Data(data[Int(span.lowerBound)...Int(span.upperBound)])
+                code = status
+            }
         }
         send(connection, code: code, data: data, mime: mime, extra: extra, head: head)
     }
@@ -713,19 +898,20 @@ public actor HLSProxy {
         if dropped > 0 { body = cleaned; mime = "video/mp2t"; repaired("image-header", host: host, detail: "bytes=\(dropped)") }
         let total: Int? = ended ? body.count : expected.map { $0 - dropped }
         var code = 200, extra = "", skip = 0, length = total, limit: Int?
-        if let range, let low = Int(range.components(separatedBy: "-")[0]), low >= 0 {
-            if let total, low < total {
-                let high = min(Int(range.components(separatedBy: "-").last ?? "") ?? (total - 1), total - 1)
-                if high >= low {
-                    code = 206; extra = "Content-Range: bytes \(low)-\(high)/\(total)\r\n"
-                    skip = low; length = high - low + 1; limit = high - low + 1
-                }
-            } else if total == nil, low > 0 {
-                // The server ignored the range and didn't say how long the file is: no part can be cut from it.
+        if let range, let total {
+            guard let (span, status) = LocalMediaServer.span("range: bytes=" + range, size: Int64(total)) else {
                 stream.task.cancel()
-                stats.failed(host, status: nil, message: "range ignored")
-                send(connection, code: 502, data: Data()); return
+                send(connection, code: 416, data: Data(), extra: "Content-Range: bytes */\(total)\r\n", head: head); return
             }
+            if status == 206 {
+                code = status; extra = "Content-Range: bytes \(span.lowerBound)-\(span.upperBound)/\(total)\r\n"
+                skip = Int(span.lowerBound); length = span.count; limit = span.count
+            }
+        } else if let range, let low = Int(range.components(separatedBy: "-")[0]), low > 0 {
+            // The server ignored the range and didn't say how long the file is: no part can be cut from it.
+            stream.task.cancel()
+            stats.failed(host, status: nil, message: "range ignored")
+            send(connection, code: 502, data: Data()); return
         }
         let header = Self.header(code: code, length: length, mime: mime, extra: extra)
         await pipe(connection, header: header, first: body, rest: ended ? nil : iterator, task: stream.task, skip: skip, limit: limit, head: head, host: host)
@@ -783,9 +969,9 @@ public actor HLSProxy {
     }
 
     /// The playlist with every http(s) address in it pointing here, and the names it gave them.
-    private func rewrite(_ text: String, origin: URL) -> (text: String, names: Set<String>, master: Bool) {
+    private func rewrite(_ text: String, origin: URL) -> (text: String, names: Set<String>, master: Bool, media: [String]) {
         let master = text.contains("#EXT-X-STREAM-INF")
-        var names = Set<String>(), lines: [String] = []
+        var names = Set<String>(), lines: [String] = [], media: [String] = []
         for line in text.components(separatedBy: "\n") {
             // A playlist with CRLF line ends (#6295) leaves a `\r` on each line: kept in an address, Foundation encodes it
             // as `%0D` and a signed address no longer matches its signature (403), so it goes with the spaces.
@@ -794,6 +980,7 @@ public actor HLSProxy {
             if !value.hasPrefix("#") {
                 guard let url = Self.web(value, origin: origin) else { lines.append(line); continue }
                 let address = register(url, kind: master ? .playlist : .segment)
+                media.append(address.lastPathComponent)
                 names.insert(address.lastPathComponent); lines.append(address.absoluteString); continue
             }
             guard let address = HLSSanitizer.attribute("URI", in: value), let url = Self.web(address, origin: origin) else { lines.append(line); continue }
@@ -802,7 +989,7 @@ public actor HLSProxy {
             names.insert(local.lastPathComponent)
             lines.append(value.replacingOccurrences(of: "URI=\"\(address)\"", with: "URI=\"\(local.absoluteString)\""))
         }
-        return (lines.joined(separator: "\n"), names, master)
+        return (lines.joined(separator: "\n"), names, master, media)
     }
 
     /// Notes the names live media playlist `playlist` lists now. Those its window moved past, and no other playlist
@@ -823,6 +1010,8 @@ public actor HLSProxy {
     }
     /// How many addresses the proxy knows by name, for tests.
     var routeCount: Int { routes.count }
+    /// Completed disk segments, so tests can wait for speculative reads before requesting their bytes.
+    var cachedSegmentCount: Int { segments.count }
 
     /// An address of the playlist that this proxy fetches: http or https. A `data:` key or an `skd:` one stays as it is.
     private static func web(_ address: String, origin: URL) -> URL? {
@@ -842,7 +1031,7 @@ public actor HLSProxy {
         }
     }
 
-    private static let reasons = [200: "OK", 206: "Partial Content", 403: "Forbidden", 404: "Not Found", 405: "Method Not Allowed",
+    private static let reasons = [200: "OK", 206: "Partial Content", 403: "Forbidden", 404: "Not Found", 405: "Method Not Allowed", 416: "Range Not Satisfiable",
                                   495: "SSL Certificate Error", 502: "Bad Gateway", 504: "Gateway Timeout"]
     /// A response's head; with no length the body ends when the connection closes.
     static func header(code: Int, length: Int?, mime: String, extra: String = "") -> Data {
