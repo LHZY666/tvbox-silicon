@@ -99,11 +99,12 @@ struct CloudStreamsTests {
 
     /// A file whose audio sits far from its video is read in two places at once. Neither reader
     /// may cancel the other's chunks (the sound dropped out on Apple TV when they did).
-    @Test func twoDistantReadersBothFinish() async throws {
+    @Test(arguments: [false, true]) func twoDistantReadersBothFinish(diskCache: Bool) async throws {
         let chunk = CloudByteStream.chunkSize
         let size = chunk * 30
-        let (url, bytes) = try await served("interleaved.mp4", size: size)
+        let (url, bytes) = try await served("interleaved-\(UUID().uuidString).mp4", size: size)
         let stream = CloudByteStream(source: .init(url: url, headers: [:], length: size, name: "interleaved.mp4"), session: RangeServer.session) { nil }
+        if diskCache { await stream.useDiskCache(PlaybackDiskCache(bytes: 4 * chunk)) }
         func sequential(from start: Int, chunks: Int) async throws -> Data {
             var at = start, copy = Data()
             while at < start + chunks * chunk { let part = try await stream.read(at: at, count: start + chunks * chunk - at); copy.append(part); at += part.count }
@@ -120,7 +121,7 @@ struct CloudStreamsTests {
     /// behind where the older got to, while another request reads its sound further back. The newer one counted as a
     /// third reader, a seek, which cancelled the chunks the others were reading ahead: a bundle's proxy then fetched them
     /// again and again, and a 4K episode stalled once the speed fell below its bitrate.
-    @Test func overlappingRequestsDoNotFetchChunksAgain() async throws {
+    @Test(arguments: [false, true]) func overlappingRequestsDoNotFetchChunksAgain(diskCache: Bool) async throws {
         let chunk = CloudByteStream.chunkSize
         let size = chunk * 48
         var bytes = Data(count: size)
@@ -129,6 +130,7 @@ struct CloudStreamsTests {
         // Answered a little later, so the chunks read ahead are still on their way when the next read comes.
         let url = RangeServer.add(name, bytes, connections: 64)
         let stream = CloudByteStream(source: .init(url: url, headers: [:], length: size, name: name), session: RangeServer.session, parallel: 2) { nil }
+        if diskCache { await stream.useDiskCache(PlaybackDiskCache(bytes: 4 * chunk)) }
         for step in 0..<16 {
             // The sound, the video, and the video's newer request three chunks behind it.
             for index in [step, 14 + step, 11 + step] {
@@ -355,6 +357,38 @@ struct CloudStreamsTests {
         await stream.clear()
     }
 
+    @Test(arguments: [false, true]) func aStoppedRefreshCannotReplaceAReopenedStream(clear: Bool) async throws {
+        let name = UUID().uuidString
+        let stale = RangeServer.add(name + "-stale.mp4", Data(repeating: 1, count: 64))
+        let fresh = RangeServer.add(name + "-fresh.mp4", Data(repeating: 2, count: 64))
+        let expired = fresh.deletingLastPathComponent().appending(path: name + "-expired.mp4")
+        let calls = CloudCounter()
+        let stream = CloudByteStream(source: .init(url: expired, headers: [:], length: 64, name: name),
+                                     session: RangeServer.session, parallel: 1) {
+            calls.add(1)
+            if calls.value == 1 {
+                // Some plugin resolvers return an answer even after their task was cancelled.
+                try? await Task.sleep(for: .seconds(3600))
+                return .init(url: stale, headers: [:], length: 64, name: name)
+            }
+            return .init(url: fresh, headers: [:], length: 64, name: name)
+        }
+        await stream.useDiskCache(PlaybackDiskCache(bytes: 4 * CloudByteStream.chunkSize))
+        let waiting = Task { try await stream.read(at: 0, count: 4) }
+        for _ in 0..<200 {
+            if calls.value > 0 { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        try #require(calls.value == 1)
+        if clear { await stream.clear() } else { _ = await stream.restart() }
+        #expect(try await stream.read(at: 0, count: 4) == Data(repeating: 2, count: 4))
+        await #expect(throws: (any Error).self) { try await waiting.value }
+        #expect(await stream.currentSource.url == fresh)
+        #expect(RangeServer.requests(name + "-stale.mp4") == 0)
+        #expect(calls.value == 2)
+        await stream.clear()
+    }
+
     /// Issue #485: iOS took back the suspended app's sockets, so a bundle's proxy refuses connections on its old port.
     /// The stream asks where the proxy listens now and reads on from there, instead of failing every read.
     @Test func aRefusedLoopbackProxyMovesToItsNewPort() async throws {
@@ -402,6 +436,103 @@ struct CloudStreamsTests {
         #expect(await CatPawOpen.sameFile(proxied, at: RangeServer.add("direct-changed.mp4", changed), headers: [:], session: RangeServer.session) == nil)
         // An expired link.
         #expect(await CatPawOpen.sameFile(proxied, at: try #require(URL(string: "https://cloud.test/direct-expired.mp4")), headers: [:], session: RangeServer.session) == nil)
+    }
+
+    @Test(arguments: [0, 83]) func diskWindowAdvancesAndWrapsAtTheSelectedSize(extraBytes: Int) async throws {
+        let chunk = CloudByteStream.chunkSize
+        let name = UUID().uuidString + ".mp4"
+        var bytes = Data()
+        for index in 0..<7 { bytes.append(Data(repeating: UInt8(index), count: chunk)) }
+        bytes.append(Data(repeating: 7, count: 83))
+        let url = RangeServer.add(name, bytes)
+        let stream = CloudByteStream(source: .init(url: url, headers: [:], length: bytes.count, name: name),
+                                     session: RangeServer.session, parallel: 1) { nil }
+        await stream.useDiskCache(PlaybackDiskCache(bytes: 4 * chunk + extraBytes))
+        _ = try await stream.read(at: 0, count: 16)
+        for _ in 0..<200 {
+            if RangeServer.requests(name) >= 4 { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(RangeServer.starts(name) == [0, chunk, 2 * chunk, 3 * chunk])
+        for index in 1...7 {
+            let data = try await stream.read(at: index * chunk, count: 100)
+            #expect(data == Data(repeating: UInt8(index), count: index == 7 ? 83 : 100))
+        }
+        #expect(RangeServer.requests(name) == 8)
+        // A backwards seek must never return the last chunk that occupied the same slot.
+        let earlier = try await stream.read(at: chunk + 123, count: 50)
+        #expect(earlier == Data(repeating: 1, count: 50))
+        await stream.clear()
+        #expect(stream.bufferedAhead.withLock { $0 } == 0)
+    }
+
+    @Test func aBackwardSeekRefillsTheDiskWindow() async throws {
+        let chunk = CloudByteStream.chunkSize
+        let name = UUID().uuidString + ".mp4"
+        var bytes = Data()
+        for index in 0..<8 { bytes.append(Data(repeating: UInt8(index), count: chunk)) }
+        let url = RangeServer.add(name, bytes)
+        let stream = CloudByteStream(source: .init(url: url, headers: [:], length: bytes.count, name: name),
+                                     session: RangeServer.session, parallel: 1) { nil }
+        await stream.useDiskCache(PlaybackDiskCache(bytes: 4 * chunk))
+        for index in [0, 4] {
+            #expect(try await stream.read(at: index * chunk, count: 16) == Data(repeating: UInt8(index), count: 16))
+            for _ in 0..<200 {
+                if RangeServer.requests(name) >= index + 4 { break }
+                try await Task.sleep(for: .milliseconds(25))
+            }
+        }
+        // Chunks 1...3 were only on disk, and the second window replaced all their slots.
+        #expect(try await stream.read(at: chunk, count: 16) == Data(repeating: 1, count: 16))
+        for _ in 0..<200 {
+            if RangeServer.starts(name).filter({ $0 == 3 * chunk }).count == 2 { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(RangeServer.starts(name).filter { $0 == 2 * chunk }.count == 2)
+        #expect(RangeServer.starts(name).filter { $0 == 3 * chunk }.count == 2)
+        await stream.clear()
+    }
+
+    @Test func originalSampleEntriesReplaceBothMemoryAndDiskCopies() async throws {
+        let chunk = CloudByteStream.chunkSize
+        let name = UUID().uuidString + ".mp4"
+        let entry = Data([0, 0, 0, 120]) + Data("hev1".utf8) + Data(repeating: 0, count: 6) + Data([0, 1])
+        var bytes = Data(repeating: 7, count: 4 * chunk)
+        bytes.replaceSubrange(0..<entry.count, with: entry)
+        let url = RangeServer.add(name, bytes)
+        let stream = CloudByteStream(source: .init(url: url, headers: [:], length: bytes.count, name: name),
+                                     session: RangeServer.session, parallel: 1) { nil }
+        await stream.useDiskCache(PlaybackDiskCache(bytes: 4 * chunk))
+        #expect(try await stream.read(at: 4, count: 4) == Data("hvc1".utf8))
+        await stream.keepSampleEntries()
+        #expect(try await stream.read(at: 4, count: 4) == Data("hev1".utf8))
+        let before = RangeServer.starts(name).filter { $0 == 0 }.count
+        await stream.keepSampleEntries()
+        #expect(try await stream.read(at: 4, count: 4) == Data("hev1".utf8))
+        #expect(RangeServer.starts(name).filter { $0 == 0 }.count == before)
+        await stream.clear()
+    }
+
+    @Test func aBorrowedPlayerSourceKeepsOriginalBytesAndItsCachePolicy() async throws {
+        let chunk = CloudByteStream.chunkSize
+        let name = UUID().uuidString + ".mp4"
+        let entry = Data([0, 0, 0, 120]) + Data("dvhe".utf8) + Data(repeating: 0, count: 6) + Data([0, 1])
+        var bytes = Data(repeating: 7, count: 8 * chunk)
+        bytes.replaceSubrange(0..<entry.count, with: entry)
+        let upstream = RangeServer.add(name, bytes)
+        let url = CloudStreams.register(.init(url: upstream, headers: [:], length: bytes.count, name: name),
+                                        session: RangeServer.session, parallel: 1) { nil }
+        defer { CloudStreams.stop(url) }
+        let source = try #require(CloudStreams.playerSource(for: url))
+        await source.useDiskCache(PlaybackDiskCache(bytes: 4 * chunk))
+        #expect(try await source.read(at: 4, count: 4) == Data("dvhe".utf8))
+        for _ in 0..<200 {
+            if RangeServer.requests(name) >= 4 { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(RangeServer.starts(name) == [0, chunk, 2 * chunk, 3 * chunk])
+        await source.close()
+        #expect(try await source.read(at: 4, count: 4) == Data("dvhe".utf8))
     }
 
     /// Issue #2175: the stream reports how many seconds of cached bytes it already holds ahead of AVPlayer's reads.
