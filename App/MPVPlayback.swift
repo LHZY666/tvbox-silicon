@@ -106,6 +106,9 @@ final class MPVPlayback {
         return [.mpv, .aether].contains(PlayerEngine.effective)
     }
 
+    /// mpv also accepts ordinary files and local HLS adapters when explicitly selected.
+    static var mpvForced: Bool { forced && PlayerEngine.effective != .aether }
+
     /// Starts playing `source` (closed by the player when it stops) from `start` seconds.
     func start(_ source: RemuxSource, name: String, start: Double?, speed: Float, volume: Float, muted: Bool) throws {
         do {
@@ -124,6 +127,7 @@ final class MPVPlayback {
 
     /// Starts a local, app-proxied HLS stream from `start` seconds.
     func start(_ url: URL, start: Double?, speed: Float, volume: Float, muted: Bool) throws {
+        guard engine == .mpv else { throw CocoaError(.featureUnsupported) }
         try start(source: nil, name: url.lastPathComponent, start: start, speed: speed, volume: volume, muted: muted) { player in
             player.load(url, start: start)
         }
@@ -183,13 +187,13 @@ final class MPVPlayback {
             aether.stop()
             self.aether = nil
         }
-        if let aetherSource {
-            aetherSource.close()
-            self.aetherSource = nil
+        if let source = aetherSource {
+            aetherSource = nil
+            source.close()
             let previous = shutdown
             shutdown = Task {
                 await previous?.value
-                await aetherSource.closeAndWait()
+                await source.closeAndWait()
             }
         }
         if let player {

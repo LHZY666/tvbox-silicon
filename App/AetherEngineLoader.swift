@@ -124,8 +124,7 @@ final class AetherRemuxSource: NSObject, AetherByteSource, @unchecked Sendable {
     let source: RemuxSource
     private let lock = NSLock()
     private var reads: [Int: Task<Void, Never>] = [:]
-    private var closed = false
-    private var shutdown: Task<Void, Never>?
+    private var closing: Task<Void, Never>?
     private var next = 0
     /// The most one read asks the source for: the engine asks for its buffer size, a cloud stream reads ahead on its own.
     private static let largestRead = 1 << 20
@@ -135,26 +134,29 @@ final class AetherRemuxSource: NSObject, AetherByteSource, @unchecked Sendable {
     var length: Int64 { source.length }
 
     func read(at offset: Int64, count: Int, done: @escaping @Sendable (Data?) -> Void) -> Int {
-        let ticket = lock.withLock { () -> Int in next += 1; return next }
         let wanted = max(1, min(count, Self.largestRead))
-        #if DEBUG
-        // `-qaAetherFail read`: every read fails, so the engine fails to open the file (the fall back to AVPlayer).
-        if Self.qaFailsReads { done(nil); return ticket }
-        #endif
-        let task = lock.withLock { () -> Task<Void, Never>? in
-            guard !closed else { return nil }
-            let task = Task { [source, weak self] in
+        let (ticket, started) = lock.withLock { () -> (Int, Bool) in
+            next += 1
+            let ticket = next
+            guard closing == nil else { return (ticket, false) }
+            #if DEBUG
+            // `-qaAetherFail read`: every read fails, so the engine fails to open the file (the fall back to AVPlayer).
+            if Self.qaFailsReads { return (ticket, false) }
+            #endif
+            reads[ticket] = Task { [source, weak self] in
+                defer { self?.lock.withLock { _ = self?.reads.removeValue(forKey: ticket) } }
                 var data: Data?
-                do { data = try await source.read(at: offset, count: wanted) } catch {
+                do {
+                    try Task.checkCancellation()
+                    data = try await source.read(at: offset, count: wanted)
+                } catch {
                     if !(error is CancellationError), !Task.isCancelled { Diagnostics.shared.failure("aether", "source read at=\(offset)", error) }
                 }
-                self?.finishRead(ticket)
-                done(data)
+                done(Task.isCancelled ? nil : data)
             }
-            reads[ticket] = task
-            return task
+            return (ticket, true)
         }
-        if task == nil { done(nil) }
+        if !started { done(nil) }
         return ticket
     }
 
@@ -162,33 +164,25 @@ final class AetherRemuxSource: NSObject, AetherByteSource, @unchecked Sendable {
         lock.withLock { reads[ticket] }?.cancel()
     }
 
-    private func finishRead(_ ticket: Int) {
-        lock.withLock { reads.removeValue(forKey: ticket) }
-    }
+    /// Ends every read still running and closes the source (the player stopped).
+    func close() { _ = closeTask() }
 
-    /// Ends every read still running and starts closing the source (the player stopped).
-    func close() {
-        _ = beginClosing()
-    }
+    /// Waits until the source is closed and all its reads have ended, including previously cancelled reads.
+    func closeAndWait() async { await closeTask().value }
 
-    /// Waits for every registered read and the source's close to finish. Repeated calls share the same shutdown.
-    func closeAndWait() async {
-        await beginClosing().value
-    }
-
-    private func beginClosing() -> Task<Void, Never> {
+    private func closeTask() -> Task<Void, Never> {
         lock.withLock {
-            if let shutdown { return shutdown }
-            closed = true
+            if let closing { return closing }
             let running = Array(reads.values)
-            running.forEach { $0.cancel() }
-            let source = source
-            let shutdown = Task {
-                for read in running { await read.value }
+            reads = [:]
+            let task = Task { [source] in
+                running.forEach { $0.cancel() }
+                // Closing wakes reads waiting for shared downloads before we wait for their tasks.
                 await source.close()
+                for read in running { await read.value }
             }
-            self.shutdown = shutdown
-            return shutdown
+            closing = task
+            return task
         }
     }
 }
