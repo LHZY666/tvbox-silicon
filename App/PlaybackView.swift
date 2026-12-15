@@ -1126,9 +1126,10 @@ import CoreAudio
                                bilibiliPart: channel.bilibiliPart)
         do {
             let prepared = try await prepare(reopened)
-            guard generation == active, !Task.isCancelled else { Self.stopAdapter(prepared); return true }
+            guard generation == active, !Task.isCancelled else { await Self.stopAdapterAndWait(prepared); return true }
             if prepared.matroska {
-                Self.stopAdapter(prepared)
+                await Self.stopAdapterAndWait(prepared)
+                guard generation == active, !Task.isCancelled else { return true }
                 handleUnplayableMatroska()
                 return true
             }
@@ -1486,10 +1487,10 @@ import CoreAudio
                 guard self.generation == active, !Task.isCancelled else { return }
                 self.error = error.localizedDescription; self.loading = false; return
             }
-            guard self.generation == active, !Task.isCancelled, !prepared.matroska else { return Self.stopAdapter(prepared) }
+            guard self.generation == active, !Task.isCancelled, !prepared.matroska else { return await Self.stopAdapterAndWait(prepared) }
             self.adoptHLSAdapter(prepared, channel: channel, generation: active)
-            self.configure(channel, url: prepared.url, generation: active)
             self.automatic = prepared.url
+            self.configure(channel, url: prepared.url, generation: active)
         }
         return true
     }
@@ -1518,7 +1519,7 @@ import CoreAudio
             do { remuxed = try await HLSRemux.open(source, headers: channel.headers) }
             catch { if !Task.isCancelled { Diagnostics.shared.record(.warning, "player", "vp9 not converted \(Self.describe(error))") } }
             guard self.generation == active, !Task.isCancelled else {
-                if let remuxed { Remux.stop(remuxed) }
+                if let remuxed { await Remux.stopAndWait(for: remuxed) }
                 return
             }
             guard let remuxed else {
@@ -1554,7 +1555,7 @@ import CoreAudio
             do { remuxed = try await HLSRemux.open(url, headers: channel.headers) }
             catch { if !Task.isCancelled { Diagnostics.shared.record(.info, "player", "hls not repackaged \(Self.describe(error))") } }
             guard let self, self.generation == active, !Task.isCancelled else {
-                if let remuxed { Remux.stop(remuxed) }
+                if let remuxed { await Remux.stopAndWait(for: remuxed) }
                 return
             }
             guard let remuxed else {
@@ -1603,7 +1604,10 @@ import CoreAudio
             case .repackage(let source):
                 self.note(L10n.text("Repackaging the video for this device"))
                 next = try? await Self.remux(source, channel: channel)
-                guard self.generation == active, !Task.isCancelled else { if let next { Remux.stop(next) }; return }
+                guard self.generation == active, !Task.isCancelled else {
+                    if let next { await Remux.stopAndWait(for: next) }
+                    return
+                }
             case .webPage:
                 Diagnostics.shared.record(.warning, "player.webpage", "a web page, not a video host=\(url.host() ?? "-") source=\(channel.historyContext?.sourceKey ?? "-")")
                 if self.tryNextLine(after: failure) { return }
@@ -1993,7 +1997,7 @@ import CoreAudio
         // with sound alone said nothing of it (#1941).
         routeObserver = NotificationCenter.default.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let self, self.player.currentItem != nil else { return }
+                guard let self, self.player.currentItem != nil || self.mpv != nil else { return }
                 let outputs = AVAudioSession.sharedInstance().currentRoute.outputs.map(\.portType.rawValue).joined(separator: ",")
                 if outputs != self.loggedRoute {
                     self.loggedRoute = outputs
@@ -2429,7 +2433,7 @@ import CoreAudio
                 self.error = summary.message; self.loading = false; return
             }
             if let serverPosition, self.generation == activeGeneration { await self.applyServerPosition(serverPosition, channel: channel) }
-            guard self.generation == activeGeneration, !Task.isCancelled else { return Self.stopAdapter(prepared) }
+            guard self.generation == activeGeneration, !Task.isCancelled else { return await Self.stopAdapterAndWait(prepared) }
             // Drives keep originals as uploaded. One that couldn't be repackaged for AVPlayer: say so now, or
             // switch to the drive's transcoded line, instead of letting AVPlayer fail with a vague error.
             if prepared.matroska { self.handleUnplayableMatroska(); return }
@@ -2437,9 +2441,9 @@ import CoreAudio
             let address = prepared.url
             let elapsed = preparingAt.duration(to: .now).components
             Diagnostics.shared.record(.info, "player", "prepared ms=\(elapsed.seconds * 1000 + elapsed.attoseconds / 1_000_000_000_000_000)")
-            self.configure(channel, url: address, generation: activeGeneration)
             self.playing = channel; self.automatic = address
             self.externalSubtitles.begin(channel, playing: address)
+            self.configure(channel, url: address, generation: activeGeneration)
             self.loadPartExtras(channel, generation: activeGeneration)
             self.qualities = liveQualities.isEmpty ? DashStreams.qualities(for: address) : liveQualities
             self.quality = liveQuality
@@ -2488,13 +2492,16 @@ import CoreAudio
 
     private func attach(_ channel: Channel, url: URL, generation activeGeneration: UUID) {
         cancelSleepFade()
+        #if os(iOS)
+        attached = (channel, url, activeGeneration)
+        #endif
         if startMPVIfConverting(channel, url: url, generation: activeGeneration) { return }
         // Read with `openingNote`, and now AVPlayer's: repackaged as it plays.
         if MPVPlayback.enabled, Remux.isRemuxed(url) { note(L10n.text("Repackaging the video for this device")) }
         #if os(iOS)
         let relayed = relayAddress.flatMap { $0.url == url ? $0.address : nil }
         relayAddress = nil
-        attached = (channel, url, activeGeneration); relayedForAirPlay = relayed == nil ? nil : url
+        relayedForAirPlay = relayed == nil ? nil : url
         if Self.airPlayRoute { wasOnAirPlay = true }
         #else
         let relayed: URL? = nil
@@ -2559,6 +2566,11 @@ import CoreAudio
         guard restoreAfterAirPlay, !Self.airPlayRoute, !player.isExternalPlaybackActive, airPlayRestore == nil,
               let attached, attached.generation == generation, let currentItem = item, player.currentItem === currentItem else { return }
         let (channel, url, active) = attached
+        if !isLive, changesEngine(to: PlayerEngine.current) {
+            restoreAfterAirPlay = false
+            reopenForEngineChange(channel)
+            return
+        }
         let format = url.pathExtension.lowercased()
         let needsLocal = (format == "m3u8" && AdSkip.enabled) || PlaybackDiskCache(for: .avPlayer).enabled
             || (MPVPlayback.enabled && MPVPlayback.forced && !mpvFailed)
@@ -2582,7 +2594,7 @@ import CoreAudio
                   !Self.airPlayRoute, !self.player.isExternalPlaybackActive, self.proxy == nil,
                   !prepared.matroska, prepared.url != url else {
                 if self.airPlayRestoreID == id { self.airPlayRestore = nil; self.airPlayRestoreID = nil }
-                Self.stopAdapter(prepared); return
+                await Self.stopAdapterAndWait(prepared); return
             }
             self.airPlayRestore = nil; self.airPlayRestoreID = nil
             let position = self.player.currentTime().seconds
@@ -2605,9 +2617,13 @@ import CoreAudio
     /// and the receiver takes the picture too. Not while the screen is mirrored: the mirror shows the picture here.
     private func followAirPlay() {
         guard airPlayRelay == nil, let attached, attached.generation == generation,
-              let currentItem = item, player.currentItem === currentItem, relayedForAirPlay != attached.url,
               Self.airPlayRoute, !Self.screenCaptured else { return }
         let (channel, url, active) = attached
+        if mpv != nil {
+            reopenForEngineChange(channel)
+            return
+        }
+        guard let currentItem = item, player.currentItem === currentItem, relayedForAirPlay != url else { return }
         if let upstream = CloudStreams.directOrigin(for: url) {
             let position = player.currentTime().seconds
             let paused = currentItem.status == .readyToPlay && pendingResume == nil && player.timeControlStatus == .paused
@@ -2783,7 +2799,7 @@ import CoreAudio
             var remuxed: URL?
             if let source { remuxed = try? await Self.remux(source, channel: channel) }
             guard let self, self.generation == active, !Task.isCancelled, self.item === item else {
-                if let remuxed { Remux.stop(remuxed) }
+                if let remuxed { await Remux.stopAndWait(for: remuxed) }
                 return
             }
             guard let remuxed else {
@@ -2842,7 +2858,7 @@ import CoreAudio
             guard let self, self.generation == active, !Task.isCancelled, self.item === item, let remuxed, Remux.hasSound(remuxed) else {
                 if let remuxed {
                     if !Remux.hasSound(remuxed) { Diagnostics.shared.record(.info, "player", "no sound in the file; plays on as it is") }
-                    Remux.stop(remuxed)
+                    await Remux.stopAndWait(for: remuxed)
                 }
                 return
             }
@@ -3022,7 +3038,7 @@ import CoreAudio
             do { remuxed = try await HLSRemux.open(upstream, headers: channel.headers) }
             catch { if !Task.isCancelled { Diagnostics.shared.record(.info, "player", "hls not repackaged ahead \(Self.describe(error))") } }
             guard let self, self.generation == active, !Task.isCancelled else {
-                if let remuxed { Remux.stop(remuxed) }
+                if let remuxed { await Remux.stopAndWait(for: remuxed) }
                 return
             }
             self.repackagingSegments = false
@@ -3050,7 +3066,7 @@ import CoreAudio
             do { remuxed = try await HLSRemux.open(url, headers: channel.headers) }
             catch { if !Task.isCancelled { Diagnostics.shared.record(.info, "player", "hls not repackaged \(Self.describe(error))") } }
             guard let self, self.generation == active, !Task.isCancelled, self.item === item else {
-                if let remuxed { Remux.stop(remuxed) }
+                if let remuxed { await Remux.stopAndWait(for: remuxed) }
                 return
             }
             guard let remuxed else {
@@ -3995,6 +4011,8 @@ extension PlaybackSession {
     }
 
     fileprivate func prepare(_ channel: Channel, liveChannel: Bool = false) async throws -> Prepared {
+        // A cancelled preparation may itself be part of the next engine's cleanup barrier.
+        try Task.checkCancellation()
         await engineCleanup?.value
         try Task.checkCancellation()
         #if os(tvOS)
@@ -4126,7 +4144,7 @@ extension PlaybackSession {
                     source = nil
                 }
             }
-            try Task.checkCancellation()
+            if Task.isCancelled { await source?.close(); throw CancellationError() }
             if let source, let url = try await Self.remux(source, channel: channel) {
                 prepared.url = url
                 return prepared
@@ -4327,6 +4345,12 @@ extension PlaybackSession {
         CloudStreams.stop(prepared.url)
         Remux.stop(prepared.url)
         if let adapter = prepared.adapter { Task { await adapter.stop() } }
+    }
+
+    private static func stopAdapterAndWait(_ prepared: Prepared) async {
+        await prepared.adapter?.stop()
+        await Remux.stopAndWait(for: prepared.url)
+        await CloudStreams.stopAndWait(for: prepared.url)
     }
 }
 
@@ -5118,6 +5142,9 @@ extension PlaybackSession {
 
     fileprivate func startMPVIfConverting(_ channel: Channel, url: URL, generation active: UUID) -> Bool {
         guard MPVPlayback.enabled, !mpvFailed else { return false }
+        #if os(iOS)
+        guard !Self.airPlayRoute || Self.screenCaptured else { return false }
+        #endif
         let converts = Remux.convertsHDRPicture(url)
         let forced = MPVPlayback.forced
         let source: RemuxSource?
@@ -5159,7 +5186,8 @@ extension PlaybackSession {
                 else { await adapter?.useDiskCache(policy) }
             }
         }
-        paused = false; buffering = true
+        if recoveryPause.consumeStayPaused() { playback.pause() }
+        paused = playback.paused; buffering = true
         playback.onTracks = { [weak self, weak playback] in
             guard let self, let playback, self.mpv === playback, self.generation == active else { return }
             self.restoreMPVChoices(playback)
@@ -5282,16 +5310,17 @@ extension PlaybackSession {
         self.mpv = nil
     }
 
-    private func stopEngineResources(_ url: URL?) {
+    private func stopEngineResources(_ url: URL?, finishing: [Task<Void, Never>] = []) {
         let previous = engineCleanup
         let playback = mpv
         let adapter = proxy
         stopMPV()
         if let url { Remux.stop(url) }
         proxy = nil; proxyOrigin = nil; canRetryDirectHLS = false
-        guard url != nil || playback != nil || adapter != nil else { return }
+        guard url != nil || playback != nil || adapter != nil || !finishing.isEmpty else { return }
         engineCleanup = Task {
             await previous?.value
+            for preparation in finishing { await preparation.value }
             await playback?.stopAndWait()
             await adapter?.stop()
             if let url {
@@ -5334,39 +5363,62 @@ extension PlaybackSession {
         guard engine != PlayerEngine.current else { return }
         PlayerEngine.current = engine
         guard let channel = playing, !isLive, changesEngine(to: engine) else { return }
-        let resume = currentSeconds
+        Diagnostics.shared.record(.info, "player", "engine switched to=\(engine.rawValue)")
+        reopenForEngineChange(channel)
+    }
+
+    /// An explicit engine change or an AirPlay handoff waits for the old preparation before reusing its source.
+    private func reopenForEngineChange(_ channel: Channel) {
+        let position = currentSeconds
+        let resume = pendingResume ?? (position.isFinite && position > 1 ? position : nil) ?? requestedResumePosition
+        let paused = mpv?.paused ?? (item?.status == .readyToPlay && pendingResume == nil && player.timeControlStatus == .paused)
+        var finishing = preparation.map { [$0] } ?? []
         preparation?.cancel()
+        #if os(iOS)
+        if let airPlayRestore { finishing.append(airPlayRestore); airPlayRestore.cancel() }
+        airPlayRestore = nil; airPlayRestoreID = nil
+        airPlayRelay?.cancel(); airPlayRelay = nil
+        relayAddress = nil; relayedForAirPlay = nil
+        #endif
         generation = UUID()
         let active = generation
-        Diagnostics.shared.record(.info, "player", "engine switched to=\(engine.rawValue) at=\(resume.isFinite ? Int(resume) : 0)s")
         discardUpcoming()
         upcomingAttempted = false
-        stopEngineResources(automatic)
+        stopEngineResources(automatic, finishing: finishing)
         mpvFailed = false
+        recoveryPause.noteReconnect(currentlyPaused: paused, fromFailure: false, at: ProcessInfo.processInfo.systemUptime)
         detachItem()
         observation = nil
         player.replaceCurrentItem(with: nil); item = nil
-        if resume.isFinite, resume > 1 { pendingResume = resume }
+        if let resume { pendingResume = resume; exactResume = true }
         showsPicture = false; loading = true
         sampler?.cancel(); sampler = nil
         preparation = Task { [weak self] in
             guard let self else { return }
             let prepared: Prepared
-            do { prepared = try await self.prepare(channel, liveChannel: false) }
+            do { prepared = try await self.prepare(channel, liveChannel: self.isLive || self.startsFromLivePlaylist) }
             catch {
                 guard self.generation == active, !Task.isCancelled else { return }
                 self.error = error.localizedDescription; self.loading = false; return
             }
-            guard self.generation == active, !Task.isCancelled else { return Self.stopAdapter(prepared) }
-            if prepared.matroska { Self.stopAdapter(prepared); self.handleUnplayableMatroska(); return }
+            guard self.generation == active, !Task.isCancelled else { return await Self.stopAdapterAndWait(prepared) }
+            if prepared.matroska {
+                await Self.stopAdapterAndWait(prepared)
+                guard self.generation == active, !Task.isCancelled else { return }
+                self.handleUnplayableMatroska(); return
+            }
             self.adoptHLSAdapter(prepared, channel: channel, generation: active)
-            self.configure(channel, url: prepared.url, generation: active)
             self.automatic = prepared.url
+            self.externalSubtitles.playing(prepared.url)
+            self.configure(channel, url: prepared.url, generation: active)
         }
     }
 
     /// Whether the selected engine can take this source. Automatic keeps mpv when HDR conversion requires it.
     private func changesEngine(to engine: PlayerEngine) -> Bool {
+        #if os(iOS)
+        if Self.airPlayRoute, !Self.screenCaptured { return false }
+        #endif
         if mpv != nil {
             return engine == .avPlayer || (engine == .automatic && mpvByChoice)
         }
@@ -5386,6 +5438,7 @@ extension PlaybackSession {
     fileprivate func fallBackFromMPV(_ channel: Channel, url: URL, resume start: Double?, reason: String, generation active: UUID) {
         guard generation == active else { return }
         let resume = mpv.map(\.position).flatMap { $0.isFinite && $0 > 1 ? $0 : nil } ?? start
+        recoveryPause.noteReconnect(currentlyPaused: mpv?.paused == true, fromFailure: false, at: ProcessInfo.processInfo.systemUptime)
         stopEngineResources(url)
         preparation?.cancel()
         mpvFailed = true
@@ -5401,11 +5454,15 @@ extension PlaybackSession {
                 guard self.generation == active, !Task.isCancelled else { return }
                 self.error = error.localizedDescription; self.loading = false; return
             }
-            guard self.generation == active, !Task.isCancelled else { return Self.stopAdapter(prepared) }
-            if prepared.matroska { Self.stopAdapter(prepared); self.handleUnplayableMatroska(); return }
+            guard self.generation == active, !Task.isCancelled else { return await Self.stopAdapterAndWait(prepared) }
+            if prepared.matroska {
+                await Self.stopAdapterAndWait(prepared)
+                guard self.generation == active, !Task.isCancelled else { return }
+                self.handleUnplayableMatroska(); return
+            }
             self.adoptHLSAdapter(prepared, channel: channel, generation: active)
-            self.configure(channel, url: prepared.url, generation: active)
             self.automatic = prepared.url
+            self.configure(channel, url: prepared.url, generation: active)
         }
     }
 }
