@@ -124,6 +124,8 @@ final class AetherRemuxSource: NSObject, AetherByteSource, @unchecked Sendable {
     let source: RemuxSource
     private let lock = NSLock()
     private var reads: [Int: Task<Void, Never>] = [:]
+    private var closed = false
+    private var shutdown: Task<Void, Never>?
     private var next = 0
     /// The most one read asks the source for: the engine asks for its buffer size, a cloud stream reads ahead on its own.
     private static let largestRead = 1 << 20
@@ -139,27 +141,55 @@ final class AetherRemuxSource: NSObject, AetherByteSource, @unchecked Sendable {
         // `-qaAetherFail read`: every read fails, so the engine fails to open the file (the fall back to AVPlayer).
         if Self.qaFailsReads { done(nil); return ticket }
         #endif
-        let task = Task { [source, weak self] in
-            var data: Data?
-            do { data = try await source.read(at: offset, count: wanted) } catch {
-                if !(error is CancellationError), !Task.isCancelled { Diagnostics.shared.failure("aether", "source read at=\(offset)", error) }
+        let task = lock.withLock { () -> Task<Void, Never>? in
+            guard !closed else { return nil }
+            let task = Task { [source, weak self] in
+                var data: Data?
+                do { data = try await source.read(at: offset, count: wanted) } catch {
+                    if !(error is CancellationError), !Task.isCancelled { Diagnostics.shared.failure("aether", "source read at=\(offset)", error) }
+                }
+                self?.finishRead(ticket)
+                done(data)
             }
-            self?.lock.withLock { _ = self?.reads.removeValue(forKey: ticket) }
-            done(data)
+            reads[ticket] = task
+            return task
         }
-        lock.withLock { reads[ticket] = task }
+        if task == nil { done(nil) }
         return ticket
     }
 
     func cancelRead(_ ticket: Int) {
-        lock.withLock { reads.removeValue(forKey: ticket) }?.cancel()
+        lock.withLock { reads[ticket] }?.cancel()
     }
 
-    /// Ends every read still running and closes the source (the player stopped).
+    private func finishRead(_ ticket: Int) {
+        lock.withLock { reads.removeValue(forKey: ticket) }
+    }
+
+    /// Ends every read still running and starts closing the source (the player stopped).
     func close() {
-        let running = lock.withLock { () -> [Task<Void, Never>] in defer { reads = [:] }; return Array(reads.values) }
-        running.forEach { $0.cancel() }
-        Task { [source] in await source.close() }
+        _ = beginClosing()
+    }
+
+    /// Waits for every registered read and the source's close to finish. Repeated calls share the same shutdown.
+    func closeAndWait() async {
+        await beginClosing().value
+    }
+
+    private func beginClosing() -> Task<Void, Never> {
+        lock.withLock {
+            if let shutdown { return shutdown }
+            closed = true
+            let running = Array(reads.values)
+            running.forEach { $0.cancel() }
+            let source = source
+            let shutdown = Task {
+                for read in running { await read.value }
+                await source.close()
+            }
+            self.shutdown = shutdown
+            return shutdown
+        }
     }
 }
 
