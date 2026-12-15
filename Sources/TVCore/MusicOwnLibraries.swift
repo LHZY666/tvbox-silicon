@@ -152,7 +152,7 @@ public final class MusicNetworkPath: @unchecked Sendable {
     public static let shared = MusicNetworkPath()
     private let monitor = NWPathMonitor()
     private let lock = NSLock()
-    private var expensiveNow = false
+    private var expensiveNow: Bool?
     private init() {
         monitor.pathUpdateHandler = { [weak self] path in
             guard let self else { return }
@@ -160,5 +160,6 @@ public final class MusicNetworkPath: @unchecked Sendable {
         }
         monitor.start(queue: DispatchQueue(label: "MusicNetworkPath", qos: .utility))
     }
-    public var expensive: Bool { lock.withLock { expensiveNow } }
+    var current: Bool? { lock.withLock { expensiveNow } }
+    public var expensive: Bool { current ?? false }
 }

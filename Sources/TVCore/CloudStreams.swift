@@ -361,6 +361,14 @@ actor CloudByteStream {
     private var cache: [Int: Data] = [:]
     private var recent: [Int] = []
     private var inflight: [Int: Task<Data, Error>] = [:]
+    private var diskPolicy = PlaybackDiskCache(bytes: 0)
+    private var diskBudget = 0
+    private var disk: PlaybackDiskFile?
+    /// File chunk occupying each slot. Only the current read window may overwrite a slot.
+    private var slots: [Int] = []
+    private var window = 0..<0
+    private var firstMissing = 0
+    private var readingAhead: Set<Int> = []
     /// Once the player has read the file's index (`setDuration`), a chunk's bytes go to it as they arrive instead of
     /// when all 2 MB are in: a seek then waits for the drive's first bytes, not a whole chunk from each connection.
     private var progressive = false
@@ -453,7 +461,7 @@ actor CloudByteStream {
         indexBytes = CloudStreams.indexRange(head, length: source.length)
         if let range = indexBytes, range.lowerBound >= Self.chunkSize, !range.isEmpty {
             let first = range.lowerBound / Self.chunkSize
-            for index in first...min(chunks - 1, (range.upperBound - 1) / Self.chunkSize, first + 3) where cache[index] == nil && inflight[index] == nil {
+            for index in first...min(chunks - 1, (range.upperBound - 1) / Self.chunkSize, first + 3) where !cached(index) && inflight[index] == nil {
                 _ = start(index)
             }
         }
@@ -472,7 +480,7 @@ actor CloudByteStream {
     /// refuses one past its limit, and before it served any bytes that reads as a refused link.
     private func fetchIndexEarly() {
         guard chunks > 3, ["mp4", "m4v", "mov"].contains((source.name as NSString).pathExtension.lowercased()),
-              cache[chunks - 1] == nil, inflight[chunks - 1] == nil else { return }
+              !cached(chunks - 1), inflight[chunks - 1] == nil else { return }
         _ = start(chunks - 1)
     }
 
@@ -481,6 +489,8 @@ actor CloudByteStream {
         guard rewritesSampleEntries else { return }
         rewritesSampleEntries = false
         cache.removeAll(); recent.removeAll()
+        discardDisk()
+        diskBudget = 0
     }
 
     /// Up to `count` bytes at `offset`, never past the chunk that holds it.
@@ -499,18 +509,20 @@ actor CloudByteStream {
                 readers.removeFirst(readers.count - 2)
                 let windows = readers.map { $0 - ahead...$0 + ahead }
                 for (key, task) in inflight where waiting[key, default: 0] == 0 && !windows.contains(where: { $0.contains(key) }) {
-                    task.cancel(); inflight[key] = nil
+                    task.cancel(); inflight[key] = nil; readingAhead.remove(key)
                 }
             }
         }
         lastReadEnd = offset
+        positionDisk(at: index)
         updateBufferedAhead()
         let start = offset - index * Self.chunkSize
         let bytes = try await available(index, from: start)
         considerEndingBurst(at: index)
         // Not for a reader dropped while this one waited (the player jumped elsewhere): that would fetch again the
         // chunks the jump let go.
-        if readers.contains(where: near) { prefetch(after: index) }
+        if disk != nil { fillDisk() }
+        else if readers.contains(where: near) { prefetch(after: index) }
         // A copy, not a slice: AVFoundation misread slices of a cached chunk as damaged media.
         let result = Data(bytes[start..<min(bytes.count, start + count)])
         lastReadEnd = offset + result.count
@@ -528,11 +540,39 @@ actor CloudByteStream {
         return Data(bytes[start..<min(bytes.count, start + count)])
     }
 
-    private func chunk(_ index: Int) async throws -> Data {
+    private func cached(_ index: Int) -> Bool {
+        cache[index] != nil || onDisk(index)
+    }
+
+    private func onDisk(_ index: Int) -> Bool {
+        !slots.isEmpty && slots[index % slots.count] == index
+    }
+
+    private func remember(_ data: Data, at index: Int) {
+        cache[index] = data
+        recent.removeAll { $0 == index }; recent.append(index)
+        while recent.count > cacheLimit { cache[recent.removeFirst()] = nil }
+    }
+
+    private func cachedChunk(_ index: Int) -> Data? {
         if let data = cache[index] {
             recent.removeAll { $0 == index }; recent.append(index)
             return data
         }
+        guard let disk, onDisk(index) else { return nil }
+        let offset = index * Self.chunkSize
+        do {
+            let data = try disk.read(at: offset, count: min(Self.chunkSize, source.length - offset))
+            remember(data, at: index)
+            return data
+        } catch {
+            discardDisk()
+            return nil
+        }
+    }
+
+    private func chunk(_ index: Int) async throws -> Data {
+        if let data = cachedChunk(index) { return data }
         waiting[index, default: 0] += 1
         defer { waiting[index, default: 1] -= 1; if waiting[index] == 0 { waiting[index] = nil } }
         return try await (inflight[index] ?? start(index)).value
@@ -548,14 +588,12 @@ actor CloudByteStream {
 
     /// The chunk's bytes so far once they reach past `offset`, or the whole chunk.
     private func arrived(_ index: Int, past offset: Int) async throws -> Data {
+        if let data = cachedChunk(index) { return data }
         waiting[index, default: 0] += 1
         defer { waiting[index, default: 1] -= 1; if waiting[index] == 0 { waiting[index] = nil } }
         let task = inflight[index] ?? start(index)
         while true {
-            if let data = cache[index] {
-                recent.removeAll { $0 == index }; recent.append(index)
-                return data
-            }
+            if let data = cachedChunk(index) { return data }
             if let part = partial[index]?.bytes, part.count > offset { return part }
             // Finished without a chunk (failed, or the stream was cleared): its error.
             if inflight[index] == nil { return try await task.value }
@@ -565,6 +603,75 @@ actor CloudByteStream {
 
     private func wake(_ index: Int) {
         for waiter in arrivals.removeValue(forKey: index) ?? [] { waiter.resume() }
+    }
+
+    /// The player enables this only when it takes the source, after probes and next-episode preparation.
+    func useDiskCache(_ policy: PlaybackDiskCache) {
+        diskPolicy = policy
+        guard let end = lastReadEnd else { return }
+        positionDisk(at: max(0, end - 1) / Self.chunkSize)
+        fillDisk()
+    }
+
+    private func discardDisk() {
+        disk = nil
+        slots.removeAll()
+        window = 0..<0
+        cancelOutsideWindow()
+    }
+
+    private func cancelOutsideWindow() {
+        for index in readingAhead where !window.contains(index) && waiting[index] == nil {
+            inflight.removeValue(forKey: index)?.cancel()
+            readingAhead.remove(index)
+        }
+    }
+
+    private func positionDisk(at index: Int) {
+        let capacity = diskPolicy.capacity
+        if diskBudget != capacity {
+            discardDisk()
+            diskBudget = capacity
+            guard capacity >= Self.chunkSize, let file = PlaybackDiskFile(capacity: min(capacity, source.length)) else { return }
+            disk = file
+            slots = Array(repeating: -1, count: min(chunks, capacity / Self.chunkSize))
+        }
+        guard disk != nil, window.isEmpty || window.lowerBound != index else { return }
+        if !window.contains(index) { firstMissing = index }
+        window = index..<min(chunks, index + slots.count)
+        firstMissing = max(index, firstMissing)
+        cancelOutsideWindow()
+    }
+
+    private func storeOnDisk(_ data: Data, at index: Int) {
+        guard let disk, window.contains(index), !onDisk(index) else { return }
+        do {
+            try disk.write(data, at: index * Self.chunkSize)
+            slots[index % slots.count] = index
+        } catch {
+            // Keep the memory window and avoid retrying a full disk on every read.
+            discardDisk()
+        }
+    }
+
+    /// Move the contiguous frontier only as chunks arrive. Even a 20 GB window normally examines just the
+    /// few chunks in flight. Keep demand reads ahead of speculation and use the same per-drive connection cap.
+    private func fillDisk() {
+        guard disk != nil else { return }
+        if diskBudget != diskPolicy.capacity { positionDisk(at: window.lowerBound) }
+        var next = firstMissing
+        while next < window.upperBound {
+            if !onDisk(next), let data = cache[next] { storeOnDisk(data, at: next) }
+            guard disk != nil else { return }
+            if onDisk(next) {
+                if next == firstMissing { firstMissing += 1 }
+            } else if inflight[next] == nil {
+                guard inflight.count + pieceConnections < budget else { break }
+                readingAhead.insert(next)
+                _ = start(next)
+            }
+            next += 1
+        }
     }
 
     private func prefetch(after index: Int) {
@@ -590,7 +697,7 @@ actor CloudByteStream {
         guard let began = burst else { return }
         let target = bytesPerSecond.map { Int($0 * Self.burstSeconds) } ?? 3 * Self.chunkSize
         var ahead = 0, next = index + 1
-        while ahead < target, next < chunks, let data = cache[next] { ahead += data.count; next += 1 }
+        while ahead < target, next < chunks, cached(next) { ahead += min(Self.chunkSize, source.length - next * Self.chunkSize); next += 1 }
         let elapsed = Date().timeIntervalSince(began)
         guard progressive && (ahead >= target || next >= chunks) || elapsed > Self.burstLimit else { return }
         burst = nil
@@ -658,10 +765,14 @@ actor CloudByteStream {
     private func start(_ index: Int) -> Task<Data, Error> {
         let task = Task {
             do {
+                try Task.checkCancellation()
                 let data = try await self.download(index)
+                readingAhead.remove(index)
                 self.succeeded()
+                fillDisk()
                 return data
             } catch {
+                if !Task.isCancelled { readingAhead.remove(index) }
                 if !TransientRetry.isCancellation(error) { self.failed(index, error) }
                 throw error
             }
@@ -803,9 +914,9 @@ actor CloudByteStream {
                 let bytes = partial[index]?.bytes ?? Data()
                 partial[index] = nil
                 let playable = rewritesSampleEntries ? CloudStreams.playableSampleEntries(bytes) : bytes
-                cache[index] = playable
-                recent.removeAll { $0 == index }; recent.append(index)
-                while recent.count > cacheLimit { cache[recent.removeFirst()] = nil }
+                storeOnDisk(playable, at: index)
+                // Speculative reads far ahead must not evict the chunks the player is consuming.
+                if !onDisk(index) || waiting[index] != nil || !readingAhead.contains(index) { remember(playable, at: index) }
                 updateBufferedAhead()
                 return playable
             } catch let error as URLError where error.code != .cancelled && (attempt < 3 || TransientRetry.isTransient(error)) {
@@ -922,7 +1033,7 @@ actor CloudByteStream {
         return true
     }
 
-    /// Contiguous bytes already in memory past `lastReadEnd`, converted to seconds at the file's average bitrate.
+    /// Contiguous bytes in memory or on disk past the last read, converted to seconds at the file's average bitrate.
     private func updateBufferedAhead() {
         guard let end = lastReadEnd, let bytesPerSecond, bytesPerSecond > 0 else {
             bufferedAhead.withLock { $0 = 0 }
@@ -932,8 +1043,12 @@ actor CloudByteStream {
         var index = end / Self.chunkSize
         var offset = end - index * Self.chunkSize
         while index < chunks {
-            if let data = cache[index] {
-                bytes += max(0, data.count - offset)
+            if window.contains(index), index < firstMissing {
+                bytes += min(firstMissing * Self.chunkSize, source.length) - index * Self.chunkSize - offset
+                index = firstMissing
+                offset = 0
+            } else if cached(index) {
+                bytes += min(Self.chunkSize, source.length - index * Self.chunkSize) - offset
                 index += 1
                 offset = 0
             } else if let part = partial[index]?.bytes {
@@ -957,6 +1072,7 @@ actor CloudByteStream {
             + "failures=\(streak.count) lastBytes=\(Int(now.timeIntervalSince(lastArrival)))s"
         for task in inflight.values { task.cancel() }
         inflight.removeAll(); partial.removeAll(); readers.removeAll()
+        readingAhead.removeAll()
         // A refresh that never answered is asked again by the next refused chunk, not taken as failed for minutes.
         renewing?.cancel(); renewing = nil; holdUntil = nil; lastRefresh = nil
         for index in Array(arrivals.keys) { wake(index) }
@@ -965,6 +1081,10 @@ actor CloudByteStream {
     }
 
     func clear() {
+        diskPolicy = PlaybackDiskCache(bytes: 0)
+        diskBudget = 0
+        discardDisk()
+        readingAhead.removeAll()
         for task in inflight.values { task.cancel() }
         inflight.removeAll(); cache.removeAll(); recent.removeAll(); readers.removeAll(); waiting.removeAll(); partial.removeAll()
         lastReadEnd = nil
