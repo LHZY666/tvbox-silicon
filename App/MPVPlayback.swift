@@ -56,6 +56,7 @@ final class MPVPlayback {
     @ObservationIgnored var onEnd: (() -> Void)?
     @ObservationIgnored var onFailure: ((String) -> Void)?
     @ObservationIgnored private var player: MPVPlayer?
+    @ObservationIgnored private var shutdown: Task<Void, Never>?
     @ObservationIgnored private var clock: Task<Void, Never>?
     @ObservationIgnored private let opened = Date()
     @ObservationIgnored private var ended = false
@@ -86,7 +87,11 @@ final class MPVPlayback {
                 player.load(source, name: name, start: start)
             }
         } catch {
-            Task { await source.close() }
+            let previous = shutdown
+            shutdown = Task {
+                await previous?.value
+                await source.close()
+            }
             throw error
         }
     }
@@ -104,8 +109,9 @@ final class MPVPlayback {
         layer.backgroundColor = CGColor(gray: 0, alpha: 1)
         let player = MPVPlayer(layer: layer)
         player.onEvent = { [weak self] event in Task { @MainActor in self?.handle(event) } }
-        try player.start(logLevel: MPVPlayer.traces ? "v" : "info")
         self.player = player
+        do { try player.start(logLevel: MPVPlayer.traces ? "v" : "info") }
+        catch { stop(); throw error }
         player.setProperty("speed", String(speed))
         player.setProperty("volume", String(Int((volume * 100).rounded())))
         player.setProperty("mute", muted ? "yes" : "no")
@@ -140,11 +146,22 @@ final class MPVPlayback {
     func stop() {
         clock?.cancel(); clock = nil
         if let styleObserver { NotificationCenter.default.removeObserver(styleObserver); self.styleObserver = nil }
+        onFirstFrame = nil; onEnd = nil; onFailure = nil; onTracks = nil; subtitleClock = nil; onSeek = nil
         guard let player else { return }
         Diagnostics.shared.record(.info, "mpv", "stop at=\(Int(position))s dropped=\(started ? player.int("frame-drop-count") ?? -1 : -1)")
         player.stop()
         self.player = nil
-        onFirstFrame = nil; onEnd = nil; onFailure = nil; onTracks = nil; subtitleClock = nil; onSeek = nil
+        let previous = shutdown
+        shutdown = Task {
+            await previous?.value
+            await player.stopAndWait()
+        }
+    }
+
+    /// Waits for a previous `stop()` too, so a replacement player can safely reuse the same source.
+    func stopAndWait() async {
+        stop()
+        await shutdown?.value
     }
 
     var isPlaying: Bool { player != nil && !paused }
