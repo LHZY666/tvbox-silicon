@@ -1,0 +1,73 @@
+name: Playback disk cache checks
+on:
+  push:
+    branches: [ci/player-disk-precache]
+permissions:
+  contents: read
+jobs:
+  apple:
+    if: github.repository == 'LHZY666/tvbox-silicon'
+    runs-on: macos-15-intel
+    timeout-minutes: 235
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      JOBS: 3
+      MODE: focus
+      SUBJECT: b162797c4c6f336bbf4e10e87a2551e2dd14ab93
+      BASE: a20ea1200846b4d10c9efce5dcd8772eeb10c4d2
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - name: Confirm sources
+        id: prepare
+        run: |
+          set -euo pipefail
+          mkdir evidence
+          git diff --exit-code "$SUBJECT" -- . ':(exclude).github'
+          git show -s --format='%h %s' "$SUBJECT"
+          xcodebuild -version | tee evidence/xcode.txt
+          echo "xcode=$(xcodebuild -version | shasum -a 256 | cut -c1-16)" >> "$GITHUB_OUTPUT"
+          xcrun simctl list runtimes
+          df -h .
+      - uses: actions/cache/restore@v4
+        id: libs
+        with:
+          path: |
+            ~/Library/Caches/tvbox-ffmpeg/*/FFmpeg.xcframework
+            ~/Library/Caches/tvbox-libass/*/LibASS.xcframework
+            ~/Library/Caches/tvbox-sherpa-onnx/*/SherpaOnnx.xcframework
+            ~/Library/Caches/tvbox-mpv/*/MPV.xcframework
+          key: disk-cache-v1-${{ steps.prepare.outputs.xcode }}-${{ hashFiles('Scripts/build-apple-*.sh', 'Scripts/sherpa-onnx-extras/*', 'Vendor/MPV/patches/*') }}
+      - if: steps.libs.outputs.cache-hit != 'true'
+        run: brew install autoconf automake libtool pkgconf cmake ninja
+      - name: Prepare TVCore dependencies
+        run: |
+          set -eo pipefail
+          for lib in sherpa-onnx ffmpeg libass mpv; do
+            Scripts/build-apple-"$lib".sh > "evidence/$lib.log" 2>&1 || { tail -40 "evidence/$lib.log"; exit 1; }
+            tail -2 "evidence/$lib.log"
+          done
+          df -h .
+      - uses: actions/cache/save@v4
+        if: steps.libs.outputs.cache-hit != 'true'
+        with:
+          path: |
+            ~/Library/Caches/tvbox-ffmpeg/*/FFmpeg.xcframework
+            ~/Library/Caches/tvbox-libass/*/LibASS.xcframework
+            ~/Library/Caches/tvbox-sherpa-onnx/*/SherpaOnnx.xcframework
+            ~/Library/Caches/tvbox-mpv/*/MPV.xcframework
+          key: ${{ steps.libs.outputs.cache-primary-key }}
+      - name: Focused playback tests
+        if: env.MODE == 'baseline' || env.MODE == 'focus'
+        run: |
+          set -eo pipefail
+          swift test --jobs 3 --no-parallel -Xswiftc -parse-as-library --filter 'PlaybackDisk|CloudStreamsTests|CloudBufferPlan|HLSProxyTests' > evidence/swift.log 2>&1 || { grep ': error:' evidence/swift.log | sort -u | head -50 || true; tail -25 evidence/swift.log; exit 1; }
+          tail -10 evidence/swift.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: disk-cache-focus
+          path: evidence/
+          retention-days: 5
