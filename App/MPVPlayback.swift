@@ -72,6 +72,7 @@ final class MPVPlayback {
     @ObservationIgnored var onEnd: (() -> Void)?
     @ObservationIgnored var onFailure: ((String) -> Void)?
     @ObservationIgnored private var player: MPVPlayer?
+    @ObservationIgnored private var shutdown: Task<Void, Never>?
     @ObservationIgnored private var clock: Task<Void, Never>?
     @ObservationIgnored private let opened = Date()
     @ObservationIgnored private var ended = false
@@ -110,7 +111,11 @@ final class MPVPlayback {
                 player.load(source, name: name, start: start)
             }
         } catch {
-            Task { await source.close() }
+            let previous = shutdown
+            shutdown = Task {
+                await previous?.value
+                await source.close()
+            }
             throw error
         }
     }
@@ -129,8 +134,9 @@ final class MPVPlayback {
         if engine == .aether { return try startAether(source, name: name, start: start, speed: speed, volume: volume, muted: muted) }
         let player = MPVPlayer(layer: layer)
         player.onEvent = { [weak self] event in Task { @MainActor in self?.handle(event) } }
-        try player.start(logLevel: MPVPlayer.traces ? "v" : "info")
         self.player = player
+        do { try player.start(logLevel: MPVPlayer.traces ? "v" : "info") }
+        catch { stop(); throw error }
         self.speed = speed
         player.setProperty("speed", String(speed))
         player.setProperty("volume", String(Int((volume * 100).rounded())))
@@ -177,8 +183,19 @@ final class MPVPlayback {
             Diagnostics.shared.record(.info, "mpv", "stop at=\(Int(position))s dropped=\(started ? player.int("frame-drop-count") ?? -1 : -1)")
             player.stop()
             self.player = nil
+            let previous = shutdown
+            shutdown = Task {
+                await previous?.value
+                await player.stopAndWait()
+            }
         }
         onFirstFrame = nil; onEnd = nil; onFailure = nil; onTracks = nil; subtitleClock = nil; onSeek = nil; onStateChange = nil
+    }
+
+    /// Waits for a previous `stop()` too, so a replacement player can safely reuse the same source.
+    func stopAndWait() async {
+        stop()
+        await shutdown?.value
     }
 
     var isPlaying: Bool { (player != nil || aether != nil) && !paused }

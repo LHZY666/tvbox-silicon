@@ -168,6 +168,9 @@ final class RemuxSession: @unchecked Sendable {
     private var producing: Int?
     private var abandon = false
     private var closed = false
+    private var workerStarted = false
+    private var shutdown: Task<Void, Never>?
+    private var shutdownWaiters: [CheckedContinuation<Task<Void, Never>, Never>] = []
     /// Set by `handOff()`: the source went to another player, which closes it.
     private var handedOff = false
     private var produced: Int?
@@ -191,6 +194,12 @@ final class RemuxSession: @unchecked Sendable {
 
     /// Reads the file's streams and index, decides the plan and makes the initialization segments.
     func open() async throws {
+        let canOpen = condition.withLock {
+            guard !closed, !workerStarted else { return false }
+            workerStarted = true
+            return true
+        }
+        guard canOpen else { throw CancellationError() }
         RemuxSession.installLog()
         let ready = OneShot<Void>()
         let thread = Thread { [self] in run(ready) }
@@ -209,7 +218,23 @@ final class RemuxSession: @unchecked Sendable {
         condition.lock()
         closed = true
         condition.broadcast()
+        let needsCleanup = !workerStarted
         condition.unlock()
+        if needsCleanup { finishClosing() }
+    }
+
+    /// Waits for FFmpeg to release its input and for the source's asynchronous close to finish.
+    func closeAndWait() async {
+        close()
+        let work = await withCheckedContinuation { (continuation: CheckedContinuation<Task<Void, Never>, Never>) in
+            let work = condition.withLock { () -> Task<Void, Never>? in
+                if let shutdown { return shutdown }
+                shutdownWaiters.append(continuation)
+                return nil
+            }
+            if let work { continuation.resume(returning: work) }
+        }
+        await work.value
     }
 
     /// Stops repackaging and gives up the source without closing it, for the mpv engine to read instead.
@@ -382,11 +407,21 @@ final class RemuxSession: @unchecked Sendable {
         condition.lock()
         for segment in segments.values where segment.state != .done { segment.fail() }
         segments.removeAll()
-        let keepsSource = handedOff
         condition.unlock()
-        guard !keepsSource else { return }
-        let source = source
-        Task { await source.close() }
+        finishClosing()
+    }
+
+    private func finishClosing() {
+        let pending = condition.withLock { () -> (Task<Void, Never>, [CheckedContinuation<Task<Void, Never>, Never>])? in
+            guard shutdown == nil else { return nil }
+            let source = source, keepsSource = handedOff
+            let work = Task { if !keepsSource { await source.close() } }
+            shutdown = work
+            defer { shutdownWaiters = [] }
+            return (work, shutdownWaiters)
+        }
+        guard let (work, waiters) = pending else { return }
+        for waiter in waiters { waiter.resume(returning: work) }
     }
 
     private var context: UnsafeMutableRawPointer { Unmanaged.passUnretained(self).toOpaque() }
