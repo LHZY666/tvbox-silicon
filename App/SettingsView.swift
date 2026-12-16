@@ -560,7 +560,7 @@ private struct PlaybackCacheSettings: View {
 
     var body: some View {
         SettingsGroup(title: L10n.text("Disk Read-Ahead · %@", "AVPlayer"),
-                      footer: L10n.text("Each player buffers the current on-demand video on disk up to the selected size. Live streams keep their existing buffering behavior. When caching is disabled or disk space is low, playback uses memory buffering. Stopping playback frees the disk space.")) {
+                      footer: L10n.text("Supported on-demand sources use disk read-ahead up to the selected size. AVPlayer uses its own size, while mpv and AetherEngine share the mpv size. Live streams keep their existing buffering behavior. If caching is disabled or disk space is low, playback uses memory buffering. Stopping playback frees the disk space.")) {
             #if os(tvOS)
             size($avPlayer)
             #else

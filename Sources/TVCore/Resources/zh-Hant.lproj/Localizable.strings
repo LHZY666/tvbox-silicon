@@ -1814,7 +1814,7 @@
 "Disk Read-Ahead" = "磁碟預先快取";
 "Disk Read-Ahead · %@" = "磁碟預先快取 · %@";
 "Cache Size" = "快取大小";
-"Each player buffers the current on-demand video on disk up to the selected size. Live streams keep their existing buffering behavior. When caching is disabled or disk space is low, playback uses memory buffering. Stopping playback frees the disk space." = "播放時，各播放器依所選容量上限將目前的點播影片提前緩衝到磁碟。直播沿用現有緩衝方式。停用快取或磁碟空間不足時使用記憶體緩衝，停止播放後釋放磁碟空間。";
+"Supported on-demand sources use disk read-ahead up to the selected size. AVPlayer uses its own size, while mpv and AetherEngine share the mpv size. Live streams keep their existing buffering behavior. If caching is disabled or disk space is low, playback uses memory buffering. Stopping playback frees the disk space." = "支援的隨選來源會依所選容量進行磁碟預先緩衝。AVPlayer 使用自己的容量，mpv 與 AetherEngine 共用 mpv 容量。直播沿用現有緩衝方式。停用快取或磁碟空間不足時使用記憶體緩衝。停止播放後會釋放磁碟空間。";
 "Add Secondary Subtitles from Address" = "從網址加入副字幕";
 "Search Secondary Subtitles" = "搜尋副字幕";
 "%@ (loading)" = "%@（載入中）";
