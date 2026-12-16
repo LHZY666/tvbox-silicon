@@ -5183,7 +5183,8 @@ extension PlaybackSession {
                             generation: active, engine: playback.engine)
             return true
         }
-        if !isLive, playback.engine == .mpv {
+        if !isLive {
+            // AetherEngine reads the same RemuxSource and shares the mpv size because settings have two cache sizes.
             let policy = PlaybackDiskCache(for: .mpv)
             Task {
                 guard self.generation == active, self.mpv === playback else { return }

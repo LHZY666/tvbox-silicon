@@ -1799,7 +1799,7 @@
 "Disk Read-Ahead" = "디스크 미리 읽기";
 "Disk Read-Ahead · %@" = "디스크 미리 읽기 · %@";
 "Cache Size" = "캐시 크기";
-"Each player buffers the current on-demand video on disk up to the selected size. Live streams keep their existing buffering behavior. When caching is disabled or disk space is low, playback uses memory buffering. Stopping playback frees the disk space." = "각 플레이어가 재생 중인 주문형 동영상을 설정한 용량까지 디스크에 미리 저장합니다. 실시간 방송은 기존 버퍼링 방식을 유지합니다. 캐시 비활성화 또는 디스크 공간 부족 시에는 메모리 버퍼링을 사용합니다. 재생을 중지하면 디스크 공간이 해제됩니다.";
+"Supported on-demand sources use disk read-ahead up to the selected size. AVPlayer uses its own size, while mpv and AetherEngine share the mpv size. Live streams keep their existing buffering behavior. If caching is disabled or disk space is low, playback uses memory buffering. Stopping playback frees the disk space." = "지원되는 주문형 소스는 설정한 용량까지 디스크에 미리 저장합니다. AVPlayer는 자체 용량을 사용하고, mpv와 AetherEngine은 mpv 용량을 공유합니다. 실시간 방송은 기존 버퍼링 방식을 유지합니다. 캐시를 끄거나 디스크 공간이 부족하면 메모리 버퍼링을 사용합니다. 재생을 중지하면 디스크 공간이 해제됩니다.";
 "Add Secondary Subtitles from Address" = "주소로 보조 자막 추가";
 "Search Secondary Subtitles" = "보조 자막 검색";
 "%@ (loading)" = "%@(불러오는 중)";
