@@ -15,15 +15,15 @@ private func parsed(_ data: Data) -> LANDrop.Request? {
 @Test func lanDropParsesARequestWithItsQueryAndBody() throws {
     let body = "address=https%3A%2F%2Fexample.com%2Ftv.json&name=Living+room"
     let data = request("POST /123456?x=1&y=a%20b HTTP/1.1\r\nHost: 192.168.1.5:5000\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: \(body.utf8.count)", body: body)
-    let parsed = try #require(parsed(data))
-    #expect(parsed.method == "POST" && parsed.path == "/123456")
-    #expect(parsed.query == ["x": "1", "y": "a b"])
-    #expect(parsed.headers["content-type"] == "application/x-www-form-urlencoded")
-    #expect(String(decoding: parsed.body, as: UTF8.self) == body)
-    #expect(LANDrop.form(parsed.body) == ["address": "https://example.com/tv.json", "name": "Living room"])
+    let parsedRequest = try #require(parsed(data))
+    #expect(parsedRequest.method == "POST" && parsedRequest.path == "/123456")
+    #expect(parsedRequest.query == ["x": "1", "y": "a b"])
+    #expect(parsedRequest.headers["content-type"] == "application/x-www-form-urlencoded")
+    #expect(String(decoding: parsedRequest.body, as: UTF8.self) == body)
+    #expect(LANDrop.form(parsedRequest.body) == ["address": "https://example.com/tv.json", "name": "Living room"])
     // A slice of a larger buffer parses the same.
     let padded = Data("xx".utf8) + data
-    #expect(LANDrop.parse(padded[2...]) == .request(parsed))
+    #expect(LANDrop.parse(padded[2...]) == .request(parsedRequest))
 }
 
 @Test func lanDropWaitsForTheWholeRequest() {
