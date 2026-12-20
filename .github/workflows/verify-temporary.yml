@@ -1,0 +1,40 @@
+name: Temporary full verification
+
+on:
+  push:
+    branches:
+      - verify/zspace-nas-media
+
+permissions:
+  contents: read
+
+concurrency:
+  group: temporary-full-verify-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  full-verify:
+    name: Full macOS verification
+    runs-on: macos-15
+    timeout-minutes: 90
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install test tools
+        run: |
+          for formula in xcodegen ffmpeg pkgconf; do
+            brew list --versions "$formula" >/dev/null || brew install "$formula"
+          done
+      - name: Cache media dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/Library/Caches/tvbox-ffmpeg
+            ~/Library/Caches/tvbox-libass
+          key: ${{ runner.os }}-${{ runner.arch }}-xcode26.2-media-${{ hashFiles('Scripts/build-apple-ffmpeg.sh', 'Scripts/build-apple-libass.sh') }}
+      - name: Check localizations
+        run: python3 Scripts/check-localizations.py
+      - name: Run full verification
+        run: Scripts/verify.sh
