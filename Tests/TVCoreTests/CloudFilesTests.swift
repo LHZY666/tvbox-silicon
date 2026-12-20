@@ -491,6 +491,13 @@ import Testing
         #expect(try JSONDecoder().decode(AListServer.self, from: JSONEncoder().encode(server)).isEmby)
     }
 
+    @Test func anEmbyCompatibleServerAtPort8021KeepsItsPort() async throws {
+        EmbyStub.reset()
+        let server = try #require(await Emby.probe(URL(string: "http://emby.test:8021")!, session: EmbyStub.session))
+        #expect(server.isEmby && server.address == "http://emby.test:8021" && server.name == "Home")
+        #expect(EmbyStub.requestedURLs.map(\.port) == [8021])
+    }
+
     @Test func embyLibrariesListAsFoldersAndEpisodesInOrder() async throws {
         EmbyStub.reset()
         let server = AListServer(id: "e", name: "Home", address: "http://emby.test/emby", username: "me", password: "pw", kind: .emby)
@@ -867,9 +874,11 @@ final class WebDAVStub: URLProtocol, @unchecked Sendable {
 final class EmbyStub: URLProtocol, @unchecked Sendable {
     private static let lock = NSLock()
     nonisolated(unsafe) private static var log: [String] = []
+    nonisolated(unsafe) private static var requests: [URL] = []
     nonisolated(unsafe) private static var issued = 0, valid = 0
     static var calls: [String] { lock.withLock { log } }
-    static func reset() { lock.withLock { log = []; issued = 0; valid = 0 } }
+    static var requestedURLs: [URL] { lock.withLock { requests } }
+    static func reset() { lock.withLock { log = []; requests = []; issued = 0; valid = 0 } }
     static func forgetTokens() { lock.withLock { valid = issued } }
     static let session: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
@@ -901,9 +910,11 @@ final class EmbyStub: URLProtocol, @unchecked Sendable {
         }
         let (status, answer): (Int, Any) = Self.lock.withLock {
             Self.log.append("\(request.httpMethod ?? "-") \(target) \(token ?? "-")")
+            Self.requests.append(url)
             let signedIn = token.flatMap { Int($0.dropFirst(4)) }.map { $0 > Self.valid && $0 <= Self.issued } ?? false
             switch url.path {
-            case "/emby/System/Info/Public": return (200, ["Id": "abc", "Version": "4.10.2.0", "ServerName": "Home"])
+            case "/System/Info/Public", "/emby/System/Info/Public":
+                return (200, ["Id": "abc", "Version": "4.10.2.0", "ServerName": "Home"])
             case "/emby/Users/AuthenticateByName":
                 guard body["Username"] as? String == "me", body["Pw"] as? String == "pw" else { return (401, [:]) }
                 Self.issued += 1
